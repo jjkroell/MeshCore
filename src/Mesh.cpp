@@ -442,10 +442,11 @@ DispatcherAction Mesh::onRecvPacket(Packet* pkt) {
       // relay it. 0 = only directly-received OTA. Runtime-tunable via `ota config hops`.
       if (n > getOtaHopLimit()) break;
       // ALWAYS process every accepted copy: OTA handlers are idempotent, and "eventually reliable" retries
-      // deliberately re-send IDENTICAL requests — if we gated processing on hasSeen(), the dedup would
-      // suppress those retries and the transfer could never recover from a lost reply. hasSeen() is used
+      // deliberately re-send IDENTICAL requests — if we gated processing on the seen-table, the dedup would
+      // suppress those retries and the transfer could never recover from a lost reply. The seen-table is used
       // ONLY to avoid re-flooding the same packet more than once.
-      bool seen = _tables->hasSeen(pkt);
+      bool seen = _tables->wasSeen(pkt);
+      if (!seen) _tables->markSeen(pkt);   // test-and-set: record it so we re-flood this copy at most once
       ota::ota_ctx().manager.set_clock(_ms->getMillis());                 // discovery jitter/ages
       ota::ota_ctx().manager.on_message(pkt->payload, pkt->payload_len);  // central OTA receive (beacon/query/
                                                                          // have/manifest/data/proof; all roles)
@@ -795,7 +796,7 @@ void Mesh::sendOtaFlood(Packet* packet, uint32_t delay_millis) {
   packet->header &= ~PH_ROUTE_MASK;
   packet->header |= ROUTE_TYPE_FLOOD;
   packet->setPathHashSizeAndCount(1, 0);
-  _tables->hasSeen(packet);   // mark as sent, in case it floods back to us
+  _tables->markSeen(packet);  // mark as sent, in case it floods back to us
   sendPacket(packet, OTA_TX_PRIORITY, delay_millis);
 }
 #endif
