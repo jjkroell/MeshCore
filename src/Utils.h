@@ -23,6 +23,10 @@ public:
   */
   static void sha256(uint8_t *hash, size_t hash_len, const uint8_t* msg, int msg_len);
 
+  // As sha256(), but safe when `msg` may live outside RAM (e.g. memory-mapped flash): the nRF52840
+  // CryptoCell's DMA cannot read flash, so the data is bounced through a RAM buffer in chunks.
+  static void sha256_region(uint8_t *hash, size_t hash_len, const uint8_t* msg, size_t msg_len);
+
   /**
    * \brief  calculates the SHA256 hash of two fragments, 'frag1' and 'frag2' (in that order), storing in 'hash' and truncating.
   */

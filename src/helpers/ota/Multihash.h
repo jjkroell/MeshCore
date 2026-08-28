@@ -10,8 +10,13 @@
 namespace mesh {
 namespace ota {
 
+// Uses sha256_region(), not sha256(): OTA routinely hashes data that lives in memory-mapped FLASH (the
+// running image's body for its EndF check, a staged .mota's payload, merkle blocks read back from the
+// staging area). On nRF52 with USE_CC310_HW_CRYPTO the CryptoCell hashes by DMA, which cannot read flash
+// and returns a wrong digest silently. sha256_region() bounces through RAM; for RAM sources it is the
+// same result at negligible extra cost.
 inline void sha256_trunc(uint8_t* out, size_t out_len, const uint8_t* data, size_t len) {
-  mesh::Utils::sha256(out, out_len, data, (int)len);
+  mesh::Utils::sha256_region(out, out_len, data, len);
 }
 
 inline void sha256_trunc2(uint8_t* out, size_t out_len,
