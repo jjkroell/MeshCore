@@ -182,10 +182,13 @@ private:
       def("autofetch", _parent->ota_autofetch);
       def("autoinstall", _parent->ota_autoinstall);
       def("n_signers", _parent->ota_signer_count);
-      def("s0", _parent->ota_signers[0], sizeof(_parent->ota_signers[0]));
-      def("s1", _parent->ota_signers[1], sizeof(_parent->ota_signers[1]));
-      def("s2", _parent->ota_signers[2], sizeof(_parent->ota_signers[2]));
-      def("s3", _parent->ota_signers[3], sizeof(_parent->ota_signers[3]));
+      // ⚠ Key names must be letters/underscore ONLY — ConfigSerializer's is_key_char() rejects DIGITS,
+      // and the writer does not validate, so a key like "s0" is written but fails to parse on read,
+      // aborting the rest of the object. Hence sa/sb/sc/sd rather than s0..s3.
+      def("sa", _parent->ota_signers[0], sizeof(_parent->ota_signers[0]));
+      def("sb", _parent->ota_signers[1], sizeof(_parent->ota_signers[1]));
+      def("sc", _parent->ota_signers[2], sizeof(_parent->ota_signers[2]));
+      def("sd", _parent->ota_signers[3], sizeof(_parent->ota_signers[3]));
       def("ckpt", _parent->ota_checkpoint_blocks);
       def("adv_int", _parent->ota_advert_interval);
       def("max_hops", _parent->ota_max_hops);
