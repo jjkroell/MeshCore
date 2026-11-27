@@ -83,3 +83,49 @@ TEST(OtaFlashPlan, LeavesOutputUntouchedOnReject) {
   EXPECT_FALSE(mota_nrf52_stage_plan(CAP + 1, MOTA_NRF52_APP_BASE, start));
   EXPECT_EQ(start, 0x1234ABCDu);
 }
+
+// The in-place staging ceiling the bootloader can actually apply from: 0xD4000 - 0xBE000 = 90,112 B.
+// A larger delta stages fine (mota_nrf52_stage_plan accepts it) but the apply's first erase is refused,
+// so the fetch must be rejected at MANIFEST time instead of after the whole LoRa transfer.
+TEST(OtaFlashPlan, InPlaceFetchCeilingIs90112) {
+  EXPECT_EQ(MOTA_NRF52_INPLACE_STAGE_MAX, 90112u);
+  EXPECT_TRUE(mota_nrf52_fetch_fits(false, 86609u));      // the real 1.17.0 -> 1.17.1 RAK4631 delta
+  EXPECT_TRUE(mota_nrf52_fetch_fits(false, 90112u));      // exactly at the ceiling
+  EXPECT_FALSE(mota_nrf52_fetch_fits(false, 90113u));     // one byte over -> refuse before transfer
+  EXPECT_FALSE(mota_nrf52_fetch_fits(true, 50000u));      // a full image can never be applied single-slot
+  EXPECT_FALSE(mota_nrf52_fetch_fits(false, 12u));        // smaller than header + trailer
+  // the ceiling matches the bottom-aligned stage address the bootloader uses as its workspace limit
+  uint32_t start = 0;
+  ASSERT_TRUE(mota_nrf52_stage_plan(90112u, MOTA_NRF52_APP_BASE + 520u * 1024u, start));
+  EXPECT_EQ(start, MOTA_NRF52_APP_BASE + MOTA_NRF52_INPLACE_MEMORY);
+  ASSERT_TRUE(mota_nrf52_stage_plan(90113u, MOTA_NRF52_APP_BASE + 520u * 1024u, start));
+  EXPECT_LT(start, MOTA_NRF52_APP_BASE + MOTA_NRF52_INPLACE_MEMORY);   // would sit inside the workspace
+}
+
+#include "helpers/ota/OtaLaneSpec.h"
+
+// `ota pull <id> flash F,BW,SF,CR[,MIN]` / `ota lane ...` — the spec that retunes a node off its home channel.
+TEST(OtaLaneSpec, ParsesCommasSpacesAndDefaultTimeout) {
+  float f, bw; uint8_t sf, cr; uint16_t m;
+  ASSERT_TRUE(ota_parse_lane_spec("915.5,500,7,5,20", f, bw, sf, cr, m));
+  EXPECT_FLOAT_EQ(f, 915.5f); EXPECT_FLOAT_EQ(bw, 500.0f); EXPECT_EQ(sf, 7); EXPECT_EQ(cr, 5); EXPECT_EQ(m, 20);
+  ASSERT_TRUE(ota_parse_lane_spec("910.4 62.5 8 5", f, bw, sf, cr, m));
+  EXPECT_FLOAT_EQ(bw, 62.5f); EXPECT_EQ(m, 20);                       // MIN defaults to 20
+  ASSERT_TRUE(ota_parse_lane_spec("916.0, 250, 7, 5, 5", f, bw, sf, cr, m));
+  EXPECT_EQ(m, 5);
+}
+
+TEST(OtaLaneSpec, RejectsBadValues) {
+  float f, bw; uint8_t sf, cr; uint16_t m;
+  EXPECT_FALSE(ota_parse_lane_spec("915.5,500,7", f, bw, sf, cr, m));        // too few
+  EXPECT_FALSE(ota_parse_lane_spec("915.5,50,7,5", f, bw, sf, cr, m));       // not a LoRa bandwidth
+  EXPECT_FALSE(ota_parse_lane_spec("915.5,500,13,5", f, bw, sf, cr, m));     // SF out of range
+  EXPECT_FALSE(ota_parse_lane_spec("915.5,500,7,9", f, bw, sf, cr, m));      // CR out of range
+  EXPECT_FALSE(ota_parse_lane_spec("915.5,500,7.5,5", f, bw, sf, cr, m));    // SF not whole
+  EXPECT_FALSE(ota_parse_lane_spec("915.5,500,7,5,0", f, bw, sf, cr, m));    // zero timeout
+  EXPECT_FALSE(ota_parse_lane_spec("915.5,500,7,5,121", f, bw, sf, cr, m));  // > 2 h
+  EXPECT_FALSE(ota_parse_lane_spec("91.5,500,7,5", f, bw, sf, cr, m));       // freq out of range
+  EXPECT_FALSE(ota_parse_lane_spec("915.5,500,7,5,20,1", f, bw, sf, cr, m)); // trailing junk
+  EXPECT_FALSE(ota_parse_lane_spec("915.5x,500,7,5", f, bw, sf, cr, m));     // garbage
+  EXPECT_FALSE(ota_parse_lane_spec("", f, bw, sf, cr, m));
+}

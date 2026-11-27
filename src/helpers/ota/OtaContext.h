@@ -3,6 +3,7 @@
 #include <stdio.h>          // snprintf (hw_id mismatch message)
 #include <string.h>         // strncmp/strncpy (hw_id)
 #include "OtaManager.h"
+#include "OtaLaneSpec.h"      // fast-lane radio spec parser (pure; unit-tested)
 #include "OtaStore.h"
 #include "SignerAllowlist.h"
 #include "OtaApply.h"
@@ -170,6 +171,45 @@ struct OtaContext {
   }
 #endif
   void detach_folder() { manager.clear_sources(); folder_active = false; }
+
+  // ---- fast lane: move ONE direct seeder<->target transfer onto temporary radio settings ----
+  // `ota pull <id> flash F,BW,SF,CR[,MIN]` (target) or `ota lane F,BW,SF,CR[,MIN]` (seeder) arms it; Mesh::loop
+  // retunes once the CLI reply has been sent, and puts the radio back on its SAVED settings as soon as the
+  // transfer finishes / fails / goes quiet, or at the timeout — whichever is first. A reboot always comes up
+  // on the saved settings anyway, so a lane can never strand a node. While on the lane the OTA hop limit is
+  // forced to 0 (direct only): relays on the main channel can't hear us, and re-flooding every DATA fragment
+  // on a two-node link just doubles airtime and collides with the next fragment (half-duplex).
+  struct Lane {
+    enum Role : uint8_t { NONE = 0, FETCH = 1, SERVE = 2 };
+    enum End  : uint8_t { E_NONE = 0, E_DONE, E_FAILED, E_STOPPED, E_IDLE, E_TIMEOUT, E_OFF, E_NORADIO };
+    uint8_t  role = NONE;          // NONE = no lane armed
+    bool     on_air = false;       // retuned to the lane settings
+    float    freq = 0, bw = 0;
+    uint8_t  sf = 0, cr = 0;
+    uint16_t mins = 0;             // hard cap on time spent on the lane
+    uint32_t arm_at = 0, arm_hard = 0;   // retune after arm_at once TX is idle (hard cap arm_hard)
+    uint32_t on_at = 0, end_at = 0, last_rx = 0;
+    bool     heard = false;        // any OTA packet received while on the lane
+    bool     off_req = false;      // `ota lane off` while on air
+    uint8_t  saved_hops = 0;
+    bool     pull_pending = false; // FETCH: start the pull only AFTER retuning (its GET_MANIFEST goes out on the lane)
+    uint8_t  pull_mid[4] = {0};
+    uint32_t pull_target = 0;
+    // last finished lane (for `ota lane`)
+    uint8_t  last_end = E_NONE;
+    uint32_t last_secs = 0;
+  } lane;
+  bool lane_supported = false;     // set by Mesh::begin(): this firmware can retune its radio at runtime
+
+  static bool parse_lane_spec(const char* s, float& f, float& bw, uint8_t& sf, uint8_t& cr, uint16_t& mins) {
+    return ota_parse_lane_spec(s, f, bw, sf, cr, mins);
+  }
+  void arm_lane(uint8_t role, float f, float bw, uint8_t sf, uint8_t cr, uint16_t mins, uint32_t now) {
+    lane.role = role; lane.on_air = false; lane.heard = false; lane.pull_pending = false; lane.off_req = false;
+    lane.freq = f; lane.bw = bw; lane.sf = sf; lane.cr = cr; lane.mins = mins;
+    lane.arm_at = now + 2000;       // let the CLI reply (often our only confirmation, over LoRa) go out first
+    lane.arm_hard = now + 12000;    // ...but don't wait forever on a busy TX queue
+  }
 
   void track_session(uint8_t fstate, uint32_t now) {            // stamp the session start (age display)
     if (fstate != prev_fstate) {

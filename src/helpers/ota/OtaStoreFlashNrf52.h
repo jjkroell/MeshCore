@@ -61,6 +61,12 @@ public:
   uint32_t staged_size() const override { return _total; }
   void clear() override { _total = 0; _pay_idx = 0; _flushed = false; }
   bool set_meta_size(uint32_t meta_bytes) override { return meta_bytes <= PG; }  // leaves must fit page 0
+  // Refuse, at manifest time, a container the bootloader could never apply (too big for the in-place
+  // staging window, or a full image) — instead of finding out after the whole LoRa transfer.
+  bool plan_layout(bool is_full, uint32_t image_size, uint32_t payload_off, uint32_t payload_size) override {
+    (void)image_size;
+    return mota_nrf52_fetch_fits(is_full, payload_off + payload_size + 5);
+  }
   void finalize() override;
   void checkpoint() override;   // persist page 0 (leaves) + the open payload page so a reboot can resume
   bool reopen() override;       // re-attach to a container already staged in flash (scan for it)

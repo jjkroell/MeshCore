@@ -325,7 +325,7 @@ void CommonCLI::handleCommand(uint32_t sender_timestamp, char* command, char* re
         _prefs->ota_autofetch = c.manager.autofetch();
         _prefs->ota_checkpoint_blocks = c.manager.checkpoint_blocks();
         _prefs->ota_advert_interval = c.manager.advert_mins();
-        _prefs->ota_max_hops = c.manager.max_hops();
+        _prefs->ota_max_hops = c.lane.on_air ? c.lane.saved_hops : c.manager.max_hops();   // lane forces 0 temporarily
         _prefs->ota_autoinstall = c.autoinstall;
         _prefs->ota_signer_count = c.allow.count();
         for (uint8_t i = 0; i < c.allow.count() && i < MAX_OTA_SIGNERS; i++)

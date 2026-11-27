@@ -262,7 +262,7 @@ public:
   // stops re-seeding a previously-completed download — callers clear the staging store right after, so the
   // re-seed view would otherwise advertise a mota we can no longer serve.
   void reset_session() {
-    _fstate = IDLE; _have = 0; _req_count = 0; _mf_retries = 0;
+    _fstate = IDLE; _have = 0; _req_count = 0; _mf_retries = 0; _stall_reqs = 0; _fail_why = FAIL_NONE;
     clearReassembly();
     _loop_last_have = 0; _loop_last_mask = 0;
     _mf_total = 0; _mf_mask = 0; _mf_len = 0; _loop_last_mfmask = 0;
@@ -272,6 +272,12 @@ public:
 
   FetchState fetchState() const { return _fstate; }
   uint32_t blocksHave() const { return _have; }
+  // Diagnostics: block re-requests sent because a whole tick passed with no progress (lost fragment/proof
+  // or a collision). On a clean direct link this stays near 0; if it tracks the block count, the transfer
+  // is paced by the stall tick, not by the radio.
+  uint32_t stallRetries() const { return _stall_reqs; }
+  enum FailWhy : uint8_t { FAIL_NONE = 0, FAIL_NOFIT = 1 };
+  uint8_t failWhy() const { return _fail_why; }   // why the last fetch FAILED (when known)
   uint32_t blocksTotal() const { return _fbc; }
   const uint8_t* fetchManifestId() const { return _fid; }
 
@@ -361,6 +367,8 @@ private:
   uint32_t   _have = 0;
   uint32_t   _req_start = 0, _req_count = 0;   // last block requested (per-block serial flow; telemetry)
   uint32_t   _loop_last_have = 0;              // for stall detection in loop()
+  uint32_t   _stall_reqs = 0;                  // stall-driven re-requests this session (stallRetries())
+  uint8_t    _fail_why = FAIL_NONE;
   // swarm load-spreading (so 50 fetchers don't all hammer the seeder for the same block in lockstep)
   uint32_t   _rng = 0;                         // per-node LCG state (seeded from seeder_id^fid)
   uint32_t   _req_hold_at = 0;                 // _now_ms before which we hold the first REQ (startup jitter)

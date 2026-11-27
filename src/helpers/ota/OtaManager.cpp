@@ -511,7 +511,7 @@ void OtaManager::startFetch(const uint8_t* mid, uint32_t target, bool validate) 
   if (!validate && resumeStaged(mid)) return;    // (non-validate) resume a partial container left in flash
   memcpy(_fid, mid, 4);
   seedBlockRng();                                // per-node block-pick/jitter sequence (distinct per node)
-  _fstate = WANT_MANIFEST;
+  _fstate = WANT_MANIFEST; _stall_reqs = 0; _fail_why = FAIL_NONE;
   _mf_total = 0; _mf_mask = 0; _mf_len = 0; _mf_retries = 0; _loop_last_mfmask = 0;   // fresh manifest reassembly
   GetManifestMsg gm; memcpy(gm.manifest_id, _fid, 4); gm.want_mask = 0xFFFF;   // first ask: send all fragments
   uint8_t b[16];
@@ -555,9 +555,13 @@ void OtaManager::handleManifest(const uint8_t* m, uint16_t n) {
   // placement and refuse an unfittable fetch up front: a FULL payload streams to the inactive slot,
   // a delta's whole container is staged together. (image_size at mf+11, is_full from flags at mf+1.)
   bool is_full = (mf[1] & MFLAG_FULL) != 0;
-  if (!_fetch->plan_layout(is_full, rd_u32le(mf + 11), payload_off, payload_size)) { _fstate = FAILED; return; }
+  // nRF52: an in-place delta bigger than the staging window would cross the whole mesh and only THEN be
+  // refused by the bootloader — the store's plan_layout rejects it here, before a single block is fetched.
+  if (!_fetch->plan_layout(is_full, rd_u32le(mf + 11), payload_off, payload_size)) {
+    _fail_why = FAIL_NOFIT; _fstate = FAILED; return;
+  }
   unserveFetched();   // the store is about to be overwritten by this new fetch — stop re-seeding the old one
-  if (!_fetch->begin(total)) { _fstate = FAILED; return; }
+  if (!_fetch->begin(total)) { _fail_why = FAIL_NOFIT; _fstate = FAILED; return; }
   // declare the metadata extent so a flash store can pin it (leaves are written all transfer long)
   if (!_fetch->set_meta_size(payload_off)) { _fstate = FAILED; return; }
   uint8_t hdr[8];
@@ -905,7 +909,7 @@ void OtaManager::loop() {
   if ((int32_t)(_now_ms - _req_hold_at) < 0) return;   // swarm: initial random hold (de-sync N fetchers)
   // retry only when a whole tick passed with NO progress — neither a committed block nor a new fragment
   // of the in-flight block. This avoids re-request spam while a block's fragments are still streaming in.
-  if (_have == _loop_last_have && _reasm_mask == _loop_last_mask) requestMissing();
+  if (_have == _loop_last_have && _reasm_mask == _loop_last_mask) { _stall_reqs++; requestMissing(); }
   _loop_last_have = _have;
   _loop_last_mask = _reasm_mask;
 }

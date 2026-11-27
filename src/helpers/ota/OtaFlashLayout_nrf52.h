@@ -47,6 +47,20 @@ static_assert(MOTA_NRF52_BL_START < MOTA_NRF52_BL_END,    "bootloader region mus
 static_assert(MOTA_NRF52_APP_BASE + MOTA_NRF52_INPLACE_MEMORY <= MOTA_NRF52_FS_START,
               "in-place apply workspace must end at or below the staging ceiling");
 
+// Largest staged container an IN-PLACE apply can use: the bootloader's apply workspace ends at
+// APP_BASE + INPLACE_MEMORY (0xBE000) and its very first erase is the top page of that window, so a .mota
+// staged below 0xBE000 makes the apply refuse (fail-safe, old fw keeps running) — but only AFTER the whole
+// transfer. 0xD4000 - 0xBE000 = 0x16000 = 90,112 B.
+static const uint32_t MOTA_NRF52_INPLACE_STAGE_MAX =
+    MOTA_NRF52_FS_START - (MOTA_NRF52_APP_BASE + MOTA_NRF52_INPLACE_MEMORY);
+
+// Can a fetched `.mota` of this shape be applied on nRF52 at all? Called from the manifest (before any
+// block is fetched). total = the whole container (header + manifest + leaves + payload + trailer).
+inline bool mota_nrf52_fetch_fits(bool is_full, uint32_t total_size) {
+  if (is_full) return false;                              // single-slot: no room to stage a full image
+  return total_size >= 13 && total_size <= MOTA_NRF52_INPLACE_STAGE_MAX;
+}
+
 // Plan where to stage a received `.mota` of `total_size` bytes. It is placed bottom-aligned so its
 // 5-byte trailer ends exactly at FS_START (the bootloader scans downward from there), and it must sit
 // ENTIRELY within [app_end, FS_START): above the running image (`app_end` = APP_BASE + its EndF image_len)

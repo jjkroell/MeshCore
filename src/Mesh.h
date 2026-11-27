@@ -168,6 +168,17 @@ protected:
   /** \returns  max OTA flood reach in hops — accept up to N, relay while < N (0=direct). `ota config hops`. */
   virtual uint8_t getOtaHopLimit() const;
 
+  /**
+   * \brief  OTA fast lane: retune the radio to temporary settings / back to the SAVED settings. A role that
+   *         can retune at runtime overrides all three (the repeater does); the default can't, and
+   *         `ota pull ... F,BW,SF,CR` / `ota lane` then refuse instead of arming a lane that never moves.
+   */
+  virtual bool otaCanRetune() const { return false; }
+  virtual bool otaRadioRetune(float freq, float bw, uint8_t sf, uint8_t cr) { return false; }
+  virtual void otaRadioRestore() { }
+  void otaLaneStep();                     // drive the lane state machine (called from loop)
+  void otaLaneEnd(uint8_t why);
+
   // OTA mesh-integration is centralized in Mesh::begin()/loop()/dispatch, so every role (repeater,
   // companion, room, sensor, ...) gets fetch/serve/apply without per-example wiring.
   static void otaSendAdapter(void* ctx, const uint8_t* msg, uint16_t len, bool flood);

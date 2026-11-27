@@ -126,6 +126,36 @@ falls back to flash. To **stop** a download you no longer want:
 ota cancel
 ```
 
+### 3b. Faster: move the transfer to a clear channel (repeaters)
+
+On a busy or narrow home channel a transfer can take 15–20 minutes, and every node in range shares that
+airtime. If the seeder and the node being updated can hear each other **directly**, you can move just the
+two of them to a clear, wider channel for the transfer and have them come back on their own:
+
+```
+# 1. On the SEEDER (the node serving the .mota, usually on your desk over USB):
+ota lane 915.5,500,7,5,20          # freq MHz, bandwidth kHz, SF, CR, minutes (max time on the lane)
+
+# 2. On the TARGET (often remote-admin over the home channel), by the update's 8-hex id:
+ota pull 503FC5B3 flash 915.5,500,7,5,20
+```
+
+The order is the same as `tempradio`: **frequency, bandwidth, spreading factor, coding rate**, then an
+optional time limit in minutes (default 20). Both nodes must use the same settings.
+
+- The target replies first on the home channel, then retunes about 2 s later and starts the download there.
+- **It comes home by itself** — as soon as the download is complete or fails, if it hears nothing on the
+  lane for a minute, or at the time limit, whichever is first. A reboot also always comes up on the saved
+  settings, so a typo can't strand a node. (With auto-install on, it installs and reboots straight away.)
+- The seeder stays on the lane until the time limit, or 2 minutes after it last served a request.
+  `ota lane off` ends a lane early; `ota lane` shows its state.
+- While on a lane OTA is **direct only** (no relaying) — repeaters on the home channel can't hear it anyway.
+- The target is **off the home mesh** (not repeating) for the length of the transfer. Pick a channel that
+  is actually clear — a 500 kHz channel spans ±250 kHz around its centre frequency.
+- Pulling **by id** works even when `ota ls` is empty (the seeder is already waiting on the lane, so the
+  target never heard it advertise). Get the id from `motatool inspect <file>.mota`. A wrong id simply finds
+  nothing; signature, hardware and base checks still apply.
+
 ### 4. Install a downloaded update
 
 Once `ota status` shows the download is **ready to install**:

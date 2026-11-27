@@ -111,7 +111,7 @@ bool handle_ota_command(const char* command, char* reply, mesh::MainBoard& board
   if (is_cmd(a, "help|?|h", &rest)) {
     snprintf(reply, 160,
       "OTA: status | stats=admin ids/hashes | ls=find updates | get <#>=download | install | cancel | "
-      "announce | self | folder | config | key. Try `ota ls`.");
+      "lane | announce | self | folder | config | key. Try `ota ls`.");
 
   // ---- inventory dashboard: running fw (self), the one fetch session, serving state ----
   } else if (*a == 0 || is_cmd(a, "status|st", &rest)) {
@@ -126,7 +126,9 @@ bool handle_ota_command(const char* command, char* reply, mesh::MainBoard& board
       unsigned have = (unsigned)c.manager.blocksHave(), tot = (unsigned)c.manager.blocksTotal();
       unsigned pct = tot ? (unsigned)((uint64_t)have * 100 / tot) : 0;
       unsigned age = c.session_started_ms ? (unsigned)((millis() - c.session_started_ms) / 1000) : 0;
-      snprintf(dl, sizeof dl, "download: %s %u/%u (%u%%) id=%s %us", state_word(fs), have, tot, pct, midhx, age);
+      const char* sw = (fs == OtaManager::FAILED && c.manager.failWhy() == OtaManager::FAIL_NOFIT)
+                         ? "failed: too big for this board" : state_word(fs);
+      snprintf(dl, sizeof dl, "download: %s %u/%u (%u%%) id=%s %us", sw, have, tot, pct, midhx, age);
     }
     const char* hw = (c.hw_id[0]) ? c.hw_id : "?";
     const char* tenv = ota_target_env_name(c.manager.target());   // env name, or "?" if not in the table
@@ -234,6 +236,8 @@ bool handle_ota_command(const char* command, char* reply, mesh::MainBoard& board
     const OtaManager::CatRow* sel = nullptr; uint8_t mid[4];
     bool isnum = (selstr[0] == '#');
     if (!isnum) { isnum = true; for (const char* x = selstr; *x; x++) if (*x < '0' || *x > '9') { isnum = false; break; } }
+    // An 8-char selector is always a manifest id (a catalogue index is at most 2 digits), even if all digits.
+    if (strlen(selstr) == 8 && selstr[0] != '#') isnum = false;
     if (isnum) {
       int idx = atoi(selstr[0] == '#' ? selstr + 1 : selstr);
       if (idx >= 1 && idx <= c.manager.catalogCount()) sel = c.manager.catalogRow((uint8_t)(idx - 1));
@@ -241,7 +245,15 @@ bool handle_ota_command(const char* command, char* reply, mesh::MainBoard& board
       for (uint8_t k = 0; k < c.manager.catalogCount(); k++)
         if (memcmp(c.manager.catalogRow(k)->mid, mid, 4) == 0) { sel = c.manager.catalogRow(k); break; }
     }
-    if (!sel) { strcpy(reply, "ERR no such update (see the numbers in `ota ls`)"); return true; }
+    // Pull by ID without a catalogue row: an 8-hex manifest id the node has never heard advertised (e.g. the
+    // seeder is already waiting on a fast lane). Our own target is assumed; the manifest's signature, hw_id,
+    // codec and base_hash are still checked end-to-end, so a wrong id simply never matches anything.
+    bool by_id = false; uint8_t idmid[4];
+    if (!sel && !isnum && strlen(selstr) == 8 && mesh::Utils::fromHex(idmid, 4, selstr)) by_id = true;
+    if (!sel && !by_id) {
+      strcpy(reply, "ERR no such update (use a number from `ota ls`, or the 8-hex id from `motatool inspect`)");
+      return true;
+    }
     // destination is MANDATORY: with none given, show the choices (flash always; folder iff a link is up).
     if (*dst == 0) {
       if (c.folder_dest)
@@ -253,11 +265,33 @@ bool handle_ota_command(const char* command, char* reply, mesh::MainBoard& board
       return true;
     }
     if (c.apply_pending) { strcpy(reply, "ERR busy applying"); return true; }
-    // optional 3rd token: `folder validate` -> leaf-diff warm-start against a seed motatool staged (capture only)
+    // optional 3rd token: `folder validate` -> leaf-diff warm-start against a seed motatool staged (capture only),
+    // or (flash) a fast-lane radio spec F,BW,SF,CR[,MIN]: retune, fetch on the lane, come home when done.
     bool validate = false;
-    { const char* q = dst; while (*q && *q != ' ') q++; while (*q == ' ') q++;
-      if (strncmp(q, "validate", 8) == 0) validate = true; }
-    uint8_t selmid[4]; uint32_t seltgt = sel->target_id; memcpy(selmid, sel->mid, 4);   // sel may move on reset
+    const char* third = dst; while (*third && *third != ' ') third++; while (*third == ' ') third++;
+    if (strncmp(third, "validate", 8) == 0) validate = true;
+    bool use_lane = false; float lf = 0, lbw = 0; uint8_t lsf = 0, lcr = 0; uint16_t lmin = 0;
+    if (*third && !validate) {
+      if (strncmp(dst, "flash", 5) != 0) { strcpy(reply, "ERR radio settings only with `flash`"); return true; }
+      if (!OtaContext::parse_lane_spec(third, lf, lbw, lsf, lcr, lmin)) {
+        strcpy(reply, "ERR radio: F,BW,SF,CR[,MIN]  e.g. 915.5,500,7,5,20  (BW 7-500, SF 5-12, CR 5-8, MIN 1-120)");
+        return true;
+      }
+      if (!c.lane_supported) { strcpy(reply, "ERR this firmware can't retune for OTA (repeater only)"); return true; }
+      if (c.lane.role != OtaContext::Lane::NONE) { strcpy(reply, "ERR a lane is already active (`ota lane off`)"); return true; }
+      use_lane = true;
+    }
+#if defined(NRF52_PLATFORM)
+    // Check the bootloader BEFORE fetching: without the OTA-apply marker the install is refused anyway, after
+    // the whole transfer has crossed the mesh.
+    if (strncmp(dst, "flash", 5) == 0 && !c.bootloaderCaps().present) {
+      strcpy(reply, "ERR this bootloader can't install OTA updates — update the bootloader first (no download started)");
+      return true;
+    }
+#endif
+    uint8_t selmid[4]; uint32_t seltgt;
+    if (sel) { seltgt = sel->target_id; memcpy(selmid, sel->mid, 4); }   // sel may move on reset
+    else     { seltgt = c.manager.target(); memcpy(selmid, idmid, 4); }
     OtaStore* store; const char* dname;
     if (strncmp(dst, "flash", 5) == 0) {
       store = &c.fetch_store; c.fetch_store.clear(); dname = "flash"; validate = false;   // seed lives in the folder
@@ -267,9 +301,54 @@ bool handle_ota_command(const char* command, char* reply, mesh::MainBoard& board
     } else { strcpy(reply, "ERR destination must be `flash` or `folder`"); return true; }
     c.manager.reset_session();
     c.manager.set_fetch_store(store);                        // stage this pull to the chosen destination
-    c.manager.pull(selmid, seltgt, validate);                // sets want + begins the manifest fetch now
     char midhx[9]; mesh::Utils::toHex(midhx, selmid, 4);
-    snprintf(reply, 160, "OK pulling mid=%s -> %s (low priority)", midhx, dname);
+    if (use_lane) {   // defer the pull until we're ON the lane, so even the first GET_MANIFEST goes out there
+      c.arm_lane(OtaContext::Lane::FETCH, lf, lbw, lsf, lcr, lmin, millis());
+      memcpy(c.lane.pull_mid, selmid, 4); c.lane.pull_target = seltgt; c.lane.pull_pending = true;
+      char fbuf[16]; snprintf(fbuf, sizeof fbuf, "%.3f", lf);
+      snprintf(reply, 160, "OK id=%s: moving to %s/%.1f/SF%u/CR%u in 2s; back when done or %umin. `ota status` after.",
+               midhx, fbuf, lbw, (unsigned)lsf, (unsigned)lcr, (unsigned)lmin);
+    } else {
+      c.manager.pull(selmid, seltgt, validate);              // sets want + begins the manifest fetch now
+      snprintf(reply, 160, "OK pulling mid=%s -> %s (low priority)%s", midhx, dname,
+               by_id ? " — by id, not in `ota ls`" : "");
+    }
+
+  // ---- fast lane (seeder side, or status): `ota lane F,BW,SF,CR[,MIN]` | `ota lane off` | `ota lane` ----
+  } else if (is_cmd(a, "lane", &rest)) {
+    typedef OtaContext::Lane LN;
+    LN& L = c.lane;
+    static const char* const ENDS[] = {"-", "done", "failed", "stopped", "quiet", "timeout", "off", "no-radio"};
+    if (*rest == 0) {
+      char fbuf[16]; snprintf(fbuf, sizeof fbuf, "%.3f", L.freq);
+      if (L.role == LN::NONE) {
+        snprintf(reply, 160, "lane: off | last: %s %us | retries:%u",
+                 ENDS[L.last_end < 8 ? L.last_end : 0], (unsigned)L.last_secs, (unsigned)c.manager.stallRetries());
+      } else {
+        unsigned left = L.on_air ? (unsigned)((int32_t)(L.end_at - millis()) / 1000) : 0;
+        snprintf(reply, 160, "lane: %s %s %s/%.1f/SF%u/CR%u | %us left | heard:%s | retries:%u",
+                 L.role == LN::FETCH ? "fetch" : "serve", L.on_air ? "ON" : "arming", fbuf, L.bw,
+                 (unsigned)L.sf, (unsigned)L.cr, left, L.heard ? "yes" : "no", (unsigned)c.manager.stallRetries());
+      }
+    } else if (strcmp(rest, "off") == 0) {
+      if (L.role == LN::NONE) { strcpy(reply, "lane: already off"); return true; }
+      L.pull_pending = false;
+      if (L.on_air) L.off_req = true;   // Mesh::loop restores the radio on its next pass
+      else { L.role = LN::NONE; L.last_end = LN::E_OFF; L.last_secs = 0; }
+      strcpy(reply, "OK lane ending — radio back to saved settings");
+    } else {
+      float f, bw; uint8_t sf, cr; uint16_t mins;
+      if (!OtaContext::parse_lane_spec(rest, f, bw, sf, cr, mins)) {
+        strcpy(reply, "ERR usage: ota lane F,BW,SF,CR[,MIN] | off   e.g. ota lane 915.5,500,7,5,20");
+        return true;
+      }
+      if (!c.lane_supported) { strcpy(reply, "ERR this firmware can't retune for OTA (repeater only)"); return true; }
+      if (L.role != LN::NONE) { strcpy(reply, "ERR a lane is already active (`ota lane off`)"); return true; }
+      c.arm_lane(LN::SERVE, f, bw, sf, cr, mins, millis());
+      char fbuf[16]; snprintf(fbuf, sizeof fbuf, "%.3f", f);
+      snprintf(reply, 160, "OK serving on %s/%.1f/SF%u/CR%u in 2s for up to %umin (home 2min after last request)",
+               fbuf, bw, (unsigned)sf, (unsigned)cr, (unsigned)mins);
+    }
 
   // ---- discard the current session (e.g. a stalled old fetch) to free the slot ----
   } else if (is_cmd(a, "drop|cancel|stop", &rest)) {
@@ -373,7 +452,9 @@ bool handle_ota_command(const char* command, char* reply, mesh::MainBoard& board
     } else if (strncmp(p, "hops ", 5) == 0) {           // OTA flood reach in hops (0 = direct only)
       long h = atol(p + 5);
       if (h < 0 || h > 8) { strcpy(reply, "ERR usage: ota config hops <0..8>  (hops; 0 = direct only)"); return true; }
-      c.manager.set_max_hops((uint8_t)h); c.config_dirty = true;
+      if (c.lane.on_air) c.lane.saved_hops = (uint8_t)h;   // lane holds hops at 0; apply when it ends
+      else c.manager.set_max_hops((uint8_t)h);
+      c.config_dirty = true;
       sprintf(reply, "OK OTA reach = %ld hop%s (saved)%s", h, h == 1 ? "" : "s", h == 0 ? " — direct only" : "");
     } else {                                            // show current policy
       uint8_t af = c.manager.autofetch();
