@@ -199,6 +199,10 @@ struct OtaContext {
     uint8_t  last_end = E_NONE;
     uint32_t last_secs = 0;
     uint32_t direct_rx = 0;           // direct frames received this lane (fast-lane DATA)
+    bool     autolane = false;        // started by the automatic handshake (OtaManager), not a CLI command
+    bool     bye_sent = false;        // autolane fetch: DONE sent on the lane, leaving once it's out
+    uint32_t bye_at = 0;
+    uint8_t  bye_why = 0;
   } lane;
   bool lane_supported = false;     // set by Mesh::begin(): this firmware can retune its radio at runtime
 
@@ -207,6 +211,7 @@ struct OtaContext {
   }
   void arm_lane(uint8_t role, float f, float bw, uint8_t sf, uint8_t cr, uint16_t mins, uint32_t now) {
     lane.role = role; lane.on_air = false; lane.heard = false; lane.pull_pending = false; lane.off_req = false;
+    lane.autolane = false; lane.bye_sent = false;
     lane.freq = f; lane.bw = bw; lane.sf = sf; lane.cr = cr; lane.mins = mins;
     lane.arm_at = now + 2000;       // let the CLI reply (often our only confirmation, over LoRa) go out first
     lane.arm_hard = now + 12000;    // ...but don't wait forever on a busy TX queue

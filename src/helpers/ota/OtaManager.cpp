@@ -410,6 +410,7 @@ void OtaManager::handleAdv(const uint8_t* m, uint16_t n) {
   memcpy(s.seeder, a.seeder_id, 4); memcpy(s.digest, a.set_digest, 4);
   s.n_motas = a.n_motas; s.last_ms = _now_ms;
   if (changed) s.have_catalog = false;
+  if (_rx_hops == 0) { s.direct = true; s.direct_ms = _now_ms; }   // its own beacon, heard directly
 
   // interested = auto-fetch enabled, or a manual pull/want is pending. (Browsing queries via queryAll().)
   bool interested = (_autofetch != AUTOFETCH_OFF) || _have_desired_mid || _desired_target;
@@ -449,6 +450,10 @@ void OtaManager::handleHave(const uint8_t* m, uint16_t n) {
       _sources[i].have_catalog = true;
   if (_pq_active && memcmp(_pq_seeder, hv.seeder_id, 4) == 0 && memcmp(_pq_digest, hv.set_digest, 4) == 0)
     _pq_active = false;
+  if (_rx_hops == 0)                                                   // the source itself is a direct neighbour
+    for (uint8_t i = 0; i < _n_src; i++)
+      if (memcmp(_sources[i].seeder, hv.seeder_id, 4) == 0) { _sources[i].direct = true; _sources[i].direct_ms = _now_ms; }
+  bool src_direct = (_rx_hops == 0) || sourceDirect(hv.seeder_id);
   for (uint8_t r = 0; r < hv.n_rows && hv.rows; r++) {
     const uint8_t* row = hv.rows + (uint32_t)r * OTA_HAVE_ROW_BYTES;
     const uint8_t* mid = row;
@@ -476,7 +481,7 @@ void OtaManager::handleHave(const uint8_t* m, uint16_t n) {
     CatRow& c = _catalog[slot];
     c.target_id = target; c.fw_version = fwver; c.codec = codec; c.flags = flags; c.last_ms = _now_ms;
     if (have_count > c.have_max) c.have_max = have_count;             // best-known progress among sources
-    if (wantRow(mid, target, codec, flags)) startFetch(mid, target);
+    if (wantRow(mid, target, codec, flags)) considerFetch(mid, target, hv.seeder_id, src_direct);
   }
 }
 
@@ -505,6 +510,170 @@ void OtaManager::clearReassembly() {
 void OtaManager::armFirstReqHold() {
   _req_hold_at = _now_ms + (rngNext() % OTA_REQ_SPREAD_MS);
   _peer_req_block = NO_BLOCK; _peer_req_at = 0;
+}
+
+
+// ---------------- automatic fast lane (autolane) ----------------
+
+bool OtaManager::sourceDirect(const uint8_t* seeder) const {
+  for (uint8_t i = 0; i < _n_src; i++)
+    if (memcmp(_sources[i].seeder, seeder, 4) == 0)
+      return _sources[i].direct && (uint32_t)(_now_ms - _sources[i].direct_ms) < 26UL * 3600UL * 1000UL;
+  return false;
+}
+
+// An auto-fetch candidate (wantRow said yes). Without autolane (or for a manual pull) fetch as before, on
+// the home channel. With autolane, only a DIRECT neighbour is asked for a lane; a further source is left
+// alone (one of our neighbours will get the update and offer it to us).
+void OtaManager::considerFetch(const uint8_t* mid, uint32_t target, const uint8_t* src, bool src_direct) {
+  bool manual = _have_desired_mid || _desired_target;
+  if (manual || !autolaneActive()) { startFetch(mid, target); return; }
+  if (_nolane_set && memcmp(_nolane_mid, mid, 4) == 0) { startFetch(mid, target); return; }   // old-fw neighbour
+  if (_al_state != AL_IDLE) return;                // already negotiating / waiting for one
+  if (!src_direct) return;
+  memcpy(_al_mid, mid, 4); memcpy(_al_peer, src, 4); _al_target = target;
+  _al_spec = 0; _al_tries = 0; _al_rounds = 0; _al_reason = LANE_R_NONE;
+  alTry();
+}
+
+void OtaManager::sendLane(uint8_t kind, const uint8_t* to, const uint8_t* mid, const LaneSpec& l, uint8_t reason) {
+  LaneMsg lm;
+  lm.kind = kind; memcpy(lm.to, to, 4); memcpy(lm.from, _seeder_id, 4); memcpy(lm.mid, mid, 4);
+  lm.lane = l; lm.reason = reason;
+  uint8_t b[40];
+  emit(b, encode_lane(b, sizeof(b), lm), true);    // the Mesh adapter never relays OTA_LANE (direct only)
+}
+
+void OtaManager::alWait(uint32_t ms, uint8_t reason) {
+  _al_state = AL_WAIT; _al_next = _now_ms + ms; _al_reason = reason; _al_tries = 0;
+}
+
+void OtaManager::alTry() {
+  if (_al_serving) { alWait(30000, LANE_R_BUSY); return; }                      // we're on a lane ourselves
+  if (!laneWindowOpen()) { alWait(60000, LANE_R_WINDOW); return; }              // re-check every minute
+  if (alHeld()) { alWait(_hold_until - _now_ms + 2000 + rngNext() % 8000, LANE_R_NEARBY); return; }
+  sendLane(LANE_ASK, _al_peer, _al_mid, _lanes[_al_spec], LANE_R_NONE);
+  _al_state = AL_ASKING; _al_tries++; _al_next = _now_ms + OTA_AL_ASK_TIMEOUT_MS;
+}
+
+// The neighbour can't (or won't ever) do a lane for this update: fetch it the normal way.
+void OtaManager::alFallback() {
+  memcpy(_nolane_mid, _al_mid, 4); memcpy(_nolane_peer, _al_peer, 4); _nolane_set = true;
+  uint8_t mid[4]; memcpy(mid, _al_mid, 4);
+  uint32_t target = _al_target;
+  alReset(); _al_reason = LANE_R_OFF;
+  startFetch(mid, target);
+}
+
+void OtaManager::alTick() {
+  if (_al_state == AL_ASKING && (int32_t)(_now_ms - _al_next) >= 0) {
+    if (_al_tries < OTA_AL_ASKS_PER_ROUND) { alTry(); return; }
+    // No answer at all. It may be on someone else's lane right now (deaf to the home channel), so back off;
+    // only after several silent rounds conclude its firmware has no autolane.
+    if (++_al_rounds >= OTA_AL_NOREPLY_ROUNDS) { alFallback(); return; }
+    alWait(OTA_AL_BACKOFF_MS + rngNext() % OTA_AL_BACKOFF_MS, LANE_R_NONE);
+  } else if (_al_state == AL_WAIT && (int32_t)(_now_ms - _al_next) >= 0) {
+    alTry();
+  }
+}
+
+void OtaManager::handleLane(const uint8_t* m, uint16_t n) {
+  LaneMsg lm;
+  if (!decode_lane(m, n, lm)) return;
+  if (memcmp(lm.from, _seeder_id, 4) == 0) return;                 // our own
+  if (_rx_hops != 0) return;                                       // lanes are strictly between neighbours
+  bool to_me = memcmp(lm.to, _seeder_id, 4) == 0;
+
+  if (!to_me) {   // another pair's handshake: one lane per neighbourhood, hold off ours until they're done
+    if (lm.kind == LANE_ASK || lm.kind == LANE_OK) {
+      uint32_t mins = lm.lane.mins < OTA_AL_HOLD_MAX_MINS ? lm.lane.mins : OTA_AL_HOLD_MAX_MINS;
+      uint32_t until = _now_ms + (lm.kind == LANE_ASK ? OTA_AL_HOLD_ASK_MS : mins * 60000UL);
+      if (!alHeld() || (int32_t)(until - _hold_until) > 0) _hold_until = until;
+      if (!_hold_until) _hold_until = 1;
+      memcpy(_hold_a, lm.from, 4); memcpy(_hold_b, lm.to, 4);
+    } else if (lm.kind == LANE_DONE) {
+      bool held_pair = alHeld() && (memcmp(lm.from, _hold_a, 4) == 0 || memcmp(lm.from, _hold_b, 4) == 0);
+      if (held_pair) _hold_until = 0;
+      // we were waiting for exactly this lane to finish: try again shortly instead of sitting out the back-off
+      if (_al_state == AL_WAIT && (_al_reason == LANE_R_NEARBY || _al_reason == LANE_R_BUSY)
+          && (held_pair || memcmp(lm.from, _al_peer, 4) == 0))
+        _al_next = _now_ms + 2000 + rngNext() % 8000;
+    }
+    return;
+  }
+
+  if (lm.kind == LANE_ASK) {   // serve side: someone wants an update we hold
+    if (_al_serving && memcmp(lm.from, _al_serve_peer, 4) == 0 && memcmp(lm.mid, _al_serve_mid, 4) == 0) {
+      sendLane(LANE_OK, lm.from, lm.mid, _al_serve_lane, LANE_R_NONE);   // our OK was lost: repeat it
+      return;
+    }
+    uint8_t reason = LANE_R_NONE;
+    const LaneSpec* mine = nullptr;
+    if (!autolaneActive()) reason = LANE_R_OFF;
+    else if (!laneWindowOpen()) reason = LANE_R_WINDOW;
+    else if (serveEntryIndex(lm.mid) < 0) reason = LANE_R_NOTHAVE;
+    else if (_al_serving || _al_state == AL_LANE || _al_state == AL_ASKING) reason = LANE_R_BUSY;
+    else if (alHeld()) reason = LANE_R_NEARBY;
+    else {
+      for (uint8_t i = 0; i < _n_lanes; i++) if (lane_same(_lanes[i], lm.lane)) { mine = &_lanes[i]; break; }
+      if (!mine) reason = LANE_R_NOLANE;          // only ever retune to a lane OUR owner approved
+    }
+    if (!reason && !_lane_start(_ctx, LANE_ROLE_SERVE, *mine, lm.mid, 0)) reason = LANE_R_BUSY;
+    if (reason) { sendLane(LANE_BUSY, lm.from, lm.mid, lm.lane, reason); return; }
+    _al_serving = true; _al_serve_lane = *mine;
+    memcpy(_al_serve_peer, lm.from, 4); memcpy(_al_serve_mid, lm.mid, 4);
+    _al_served_ms = _now_ms; _al_n_served++;
+    sendLane(LANE_OK, lm.from, lm.mid, *mine, LANE_R_NONE);
+    return;
+  }
+
+  if (lm.kind == LANE_DONE) {   // addressed to us: on the lane, our fetcher saying goodbye
+    if (_al_serving && memcmp(lm.from, _al_serve_peer, 4) == 0 && memcmp(lm.mid, _al_serve_mid, 4) == 0)
+      _al_peer_left = true;
+    return;
+  }
+
+  // fetch side: the answer to our ASK
+  if (_al_state != AL_ASKING || memcmp(lm.from, _al_peer, 4) != 0 || memcmp(lm.mid, _al_mid, 4) != 0) return;
+  _al_rounds = 0;                                                  // it answered: it does have autolane
+  if (lm.kind == LANE_OK) {
+    const LaneSpec& mine = _lanes[_al_spec];
+    if (!lane_same(mine, lm.lane)) { alWait(10000, LANE_R_NOLANE); return; }
+    if (!_lane_start(_ctx, LANE_ROLE_FETCH, mine, _al_mid, _al_target)) { alWait(30000, LANE_R_BUSY); return; }
+    _al_state = AL_LANE; _al_reason = LANE_R_NONE;
+  } else if (lm.kind == LANE_BUSY) {
+    switch (lm.reason) {
+      case LANE_R_NOLANE:                                          // try our next approved lane
+        if (++_al_spec < _n_lanes) { _al_tries = 0; alTry(); } else alFallback();
+        break;
+      case LANE_R_OFF: alFallback(); break;                        // its autolane is off: normal fetch
+      case LANE_R_NOTHAVE: alReset(); _al_reason = LANE_R_NOTHAVE; break;
+      case LANE_R_WINDOW: alWait(600000UL + rngNext() % 300000UL, LANE_R_WINDOW); break;
+      default: alWait(OTA_AL_BACKOFF_MS / 3 + rngNext() % OTA_AL_BACKOFF_MS, lm.reason); break;   // busy/nearby
+    }
+  }
+}
+
+void OtaManager::lane_bye() {
+  if (_al_state != AL_LANE) return;
+  sendLane(LANE_DONE, _al_peer, _al_mid, _lanes[_al_spec], _fstate == COMPLETE ? LANE_R_NONE : LANE_R_UNFINISHED);
+}
+
+// The Mesh adapter calls this once an AUTOMATIC lane is over and the radio is home again.
+void OtaManager::on_lane_end(uint8_t role, bool fetch_complete) {
+  if (role == LANE_ROLE_SERVE) {
+    if (!_al_serving) return;
+    _al_serving = false; _al_peer_left = false; _al_served_ms = _now_ms;
+    sendLane(LANE_DONE, _al_serve_peer, _al_serve_mid, _al_serve_lane, LANE_R_NONE);
+    return;
+  }
+  if (_al_state != AL_LANE) return;
+  sendLane(LANE_DONE, _al_peer, _al_mid, _lanes[_al_spec], fetch_complete ? LANE_R_NONE : LANE_R_UNFINISHED);
+  if (fetch_complete) { _al_n_fetched++; alReset(); _al_reason = LANE_R_NONE; return; }
+  // Not finished: stop here rather than crawl on over the home channel. What's staged is kept, so the next
+  // lane resumes it (startFetch -> resumeStaged).
+  if (_fstate == FETCHING || _fstate == WANT_MANIFEST || _fstate == WANT_LEAVES) reset_session();
+  alWait(60000 + rngNext() % 60000, LANE_R_UNFINISHED);
 }
 
 // Begin (or resume) fetching a chosen mid: try a staged-partial resume first, else request the manifest.
@@ -882,6 +1051,7 @@ void OtaManager::noteOverheardReq(const uint8_t* m, uint16_t n) {
 }
 
 void OtaManager::loop() {
+  alTick();                                  // autolane: ASK timeouts / retries (independent of the fetch state)
   // fire a scheduled catalog query once its jitter has elapsed (unless overhearing already suppressed it)
   if (_pq_active && (int32_t)(_now_ms - _pq_at) >= 0) {
     _pq_active = false;
@@ -945,6 +1115,7 @@ void OtaManager::on_message(const uint8_t* msg, uint16_t len, bool via_direct) {
     case OTA_DATA:         handleData(msg, len, via_direct); noteOverheardData(msg, len); break;
     case OTA_REQ_PROOF:    handleReqProof(msg, len); break;
     case OTA_PROOF:        handleProof(msg, len); break;
+    case OTA_LANE:         handleLane(msg, len); break;
     default: break;
   }
 }

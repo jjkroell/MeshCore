@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "OtaFormat.h"
+#include "OtaLaneSpec.h"
 
 // Encode/decode for the OTA LoRa messages (docs/ota_protocol.md §8). Each message is a packet payload:
 // [0]=ota_msg_type, then a fixed body. Portable + allocation-free; unit-tested on the host.
@@ -122,6 +123,24 @@ struct ReqProofMsg { uint8_t manifest_id[4]; uint16_t block_idx; };
 // ---- OTA_PROOF: the merkle proof (ordered sibling digests) for one block (direct) ----
 struct ProofMsg { uint8_t manifest_id[4]; uint16_t block_idx; uint8_t n_proof; const uint8_t* proof; };
 
+// ---- OTA_LANE: automatic fast-lane handshake between DIRECT neighbours (home channel, never relayed) ----
+// body: kind(1) to(4) from(4) mid(4) lane(10, packed LaneSpec) reason(1)
+//   ASK  fetcher -> holder : "meet me on this lane for <mid>" (one of the fetcher's approved lanes)
+//   OK   holder  -> fetcher: agreed; both retune ~2 s later (the holder's own copy of the same lane)
+//   BUSY holder  -> fetcher: not now / not possible, see reason
+//   DONE either  -> anyone : "my lane with <to> is over, I'm back" (neighbours drop their hold)
+// Anyone who overhears an ASK/OK for another pair holds off its own lanes (one lane per neighbourhood).
+enum : uint8_t { LANE_ASK = 1, LANE_OK = 2, LANE_BUSY = 3, LANE_DONE = 4 };
+enum : uint8_t { LANE_R_NONE = 0, LANE_R_BUSY = 1, LANE_R_WINDOW = 2, LANE_R_NOLANE = 3, LANE_R_NOTHAVE = 4,
+                 LANE_R_OFF = 5, LANE_R_NEARBY = 6, LANE_R_UNFINISHED = 7 };
+struct LaneMsg {
+  uint8_t  kind;
+  uint8_t  to[4], from[4];   // node ids (pubkey[0:4]), like seeder_id
+  uint8_t  mid[4];
+  LaneSpec lane;
+  uint8_t  reason;           // BUSY: why; DONE: 0 = transfer finished, LANE_R_UNFINISHED = it didn't
+};
+
 // Each encode_* returns the total payload length (incl. the leading msg-type byte), 0 on overflow.
 // Each decode_* returns true on success (and points struct fields into `buf`).
 
@@ -157,6 +176,9 @@ bool     decode_req_proof(const uint8_t* buf, uint16_t len, ReqProofMsg& m);
 
 uint16_t encode_proof(uint8_t* buf, uint16_t cap, const ProofMsg& m);
 bool     decode_proof(const uint8_t* buf, uint16_t len, ProofMsg& m);
+
+uint16_t encode_lane(uint8_t* buf, uint16_t cap, const LaneMsg& m);
+bool     decode_lane(const uint8_t* buf, uint16_t len, LaneMsg& m);
 
 inline uint8_t ota_msg_type(const uint8_t* buf, uint16_t len) { return len ? buf[0] : 0xFF; }
 

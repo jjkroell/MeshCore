@@ -296,6 +296,7 @@ Message types:
 | `OTA_PROOF`        | 0x09 | direct | the merkle proof for one block |
 | `OTA_GET_LEAVES`   | 0x0A | direct | request the target's `leaves[]` fragments (`want_mask`) — warm-start only |
 | `OTA_LEAVES`       | 0x0B | direct | a fragment of the `leaves[]` array (for host-side seed leaf-diff) |
+| `OTA_LANE`         | 0x0C | 1 hop, never relayed | automatic fast-lane handshake: ASK / OK / BUSY / DONE |
 
 - **`manifest_id`** = the manifest's `merkle_root` (4 bytes) — a compact content id present in every
   transfer message, so a multi-mota server dispatches each request to the right image.
@@ -393,6 +394,11 @@ OTA_REQ_PROOF:     manifest_id[4]  block_idx(uint16)
 OTA_PROOF:         manifest_id[4]  block_idx(uint16)  n_proof(1)  proof[]   # n_proof × 4 bytes
 OTA_GET_LEAVES:    manifest_id[4]  want_mask(uint16)   # bit k = send leaves fragment k; 0xFFFF = all
 OTA_LEAVES:        manifest_id[4]  frag_idx(1)  frag_total(1)  bytes[]      # up to OTA_LEAVES_FRAG=176 leaf bytes
+OTA_LANE:          kind(1) to[4] from[4] mid[4] lane(10) reason(1)            # lane = f_khz u32, bw u16 (10 Hz units), sf, cr, mins u16
+                   kind: 1 ASK, 2 OK, 3 BUSY, 4 DONE.  BUSY reason: 1 busy, 2 window, 3 no shared lane,
+                   4 doesn't have it, 5 autolane off, 6 lane nearby.  DONE reason: 0 finished, 7 unfinished.
+                   Honoured only at 0 hops; a node overhearing another pair's ASK/OK holds off its own lanes
+                   until that pair's DONE (or a timeout). See docs/ota_user_guide.md "spread updates automatically".
 ```
 
 - **Warm-start / leaf-diff (`OTA_GET_LEAVES`/`OTA_LEAVES`) — motatool folder-capture only.** Capturing a

@@ -3,6 +3,7 @@
 #include <Dispatcher.h>
 
 #if defined(ENABLE_OTA)
+  #include "helpers/ota/OtaLaneSpec.h"   // ota::LaneSpec (autolane starter signature)
   // OTA-over-LoRa: lowest TX priority (selected only after all real traffic). The hop limit is runtime-
   // tunable (OtaManager::max_hops(), `ota config hops`); the default lives in OtaManager.h.
   #ifndef OTA_TX_PRIORITY
@@ -178,6 +179,9 @@ protected:
   virtual void otaRadioRestore() { }
   void otaLaneStep();                     // drive the lane state machine (called from loop)
   void otaLaneEnd(uint8_t why);
+  // autolane: OtaManager agreed a lane with a neighbour -> arm it (false if this node can't right now)
+  static bool otaLaneStartAdapter(void* ctx, uint8_t role, const ota::LaneSpec& lane, const uint8_t* mid, uint32_t target);
+  bool otaInstallHeldForSharing();        // autolane: keep a fresh update (don't auto-install) while sharing it
 
   // OTA mesh-integration is centralized in Mesh::begin()/loop()/dispatch, so every role (repeater,
   // companion, room, sensor, ...) gets fetch/serve/apply without per-example wiring.
@@ -199,6 +203,9 @@ protected:
   uint8_t       _ota_announce_count = 0;  // adverts sent so far (boot burst before settling to daily)
   bool          _ota_resumed = false;     // one-shot: resumed an interrupted fetch staged in flash on boot
   bool          _ota_autoinstall_tried = false;  // attempted auto-install for the current COMPLETE fetch
+  bool          _ota_was_complete = false;       // fetch state was COMPLETE last loop (edge detection)
+  unsigned long _ota_complete_at = 0;            // when the current fetch completed
+  bool          _ota_announce_now = false;       // send the next beacon even if periodic beacons are off
 #endif
 
   /**

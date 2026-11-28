@@ -68,6 +68,7 @@ bool Mesh::onRecvRaw(const uint8_t* raw, int len) {
   oc.lane.last_rx = _ms->getMillis(); oc.lane.heard = true;
   oc.lane.direct_rx++;
   oc.manager.set_clock(_ms->getMillis());
+  oc.manager.set_rx_hops(0);
   oc.manager.on_message(msg, mlen, true);
   oc.track_session(oc.manager.fetchState(), _ms->getMillis());
   return true;
@@ -94,6 +95,7 @@ void Mesh::begin() {
   _next_ota_announce = futureMillis(OTA_ANNOUNCE_BOOT_MS);    // advertise our own fw shortly after boot
   ota::ota_ctx().lane_supported = otaCanRetune();
   ota::ota_ctx().manager.set_direct_sender(Mesh::otaSendDirectAdapter);   // same ctx (this) as the mesh sender
+  ota::ota_ctx().manager.set_lane_starter(Mesh::otaLaneStartAdapter);     // autolane (off unless configured)
 #endif
 }
 
@@ -104,10 +106,18 @@ void Mesh::begin() {
 #ifndef OTA_LANE_SERVE_IDLE_MS
 #define OTA_LANE_SERVE_IDLE_MS 120000UL   // seeder: quiet this long AFTER serving someone -> go home
 #endif
+#ifndef OTA_AUTOLANE_FIRST_MS
+#define OTA_AUTOLANE_FIRST_MS   30000UL   // auto lane: the other side not heard this long after retuning -> home
+#endif
+#ifndef OTA_AUTOLANE_SERVE_IDLE_MS
+#define OTA_AUTOLANE_SERVE_IDLE_MS 15000UL  // auto lane, serving: one fetcher only, so home soon after it stops
+#endif
 
 void Mesh::otaLaneEnd(uint8_t why) {
   ota::OtaContext& oc = ota::ota_ctx();
   ota::OtaContext::Lane& L = oc.lane;
+  uint8_t role = L.role;
+  bool was_auto = L.autolane;
   if (L.on_air) {
     otaRadioRestore();                                  // back to the SAVED radio settings
     oc.manager.set_max_hops(L.saved_hops);
@@ -122,7 +132,47 @@ void Mesh::otaLaneEnd(uint8_t why) {
   L.role = ota::OtaContext::Lane::NONE;
   L.on_air = false;
   L.pull_pending = false;
+  L.autolane = false;
   _next_ota_tick = futureMillis(3000);
+  if (was_auto) {   // radio is home: tell the manager (it sends DONE so neighbours stop holding off)
+    oc.manager.set_clock(_ms->getMillis());
+    oc.manager.on_lane_end(role, oc.manager.fetchState() == ota::OtaManager::COMPLETE);
+  }
+}
+
+// autolane: the manager agreed a lane with a neighbour. Arm it exactly like the CLI does (retune ~2 s later,
+// once the OK has gone out); the fetch side starts its fetch only once on the lane (pull_pending).
+bool Mesh::otaLaneStartAdapter(void* ctx, uint8_t role, const ota::LaneSpec& l, const uint8_t* mid, uint32_t target) {
+  Mesh* m = (Mesh*)ctx;
+  ota::OtaContext& oc = ota::ota_ctx();
+  if (!oc.lane_supported || oc.lane.role != ota::OtaContext::Lane::NONE || oc.apply_pending) return false;
+  oc.arm_lane(role, ota::lane_freq(l), ota::lane_bw(l), l.sf, l.cr, l.mins, m->_ms->getMillis());
+  oc.lane.autolane = true;
+  if (role == ota::OtaContext::Lane::FETCH) {
+    oc.lane.pull_pending = true;
+    memcpy(oc.lane.pull_mid, mid, 4);
+    oc.lane.pull_target = target;
+  }
+  return true;
+}
+
+// With autolane on, a node that just finished downloading keeps the update (and offers it) for a while
+// before auto-installing: once installed and rebooted it no longer serves the delta it fetched, which would
+// stop the hop-by-hop spread at it. Install once nobody has needed it for OTA_AUTOLANE_SHARE_MS, or when the
+// lane window closes (no more lanes until tomorrow anyway).
+#ifndef OTA_AUTOLANE_SHARE_MS
+#define OTA_AUTOLANE_SHARE_MS (15UL * 60UL * 1000UL)
+#endif
+bool Mesh::otaInstallHeldForSharing() {
+  ota::OtaContext& oc = ota::ota_ctx();
+  if (!oc.manager.autolaneActive()) return false;
+  if (oc.lane.role != ota::OtaContext::Lane::NONE) return true;              // mid-lane: never
+  if (!oc.manager.laneWindowOpen()) return false;
+  unsigned long now = _ms->getMillis();
+  unsigned long last = _ota_complete_at;
+  unsigned long served = oc.manager.lastLaneServedMs();
+  if (served && (long)(served - last) > 0) last = served;
+  return (now - last) < OTA_AUTOLANE_SHARE_MS;
 }
 
 void Mesh::otaLaneStep() {
@@ -147,7 +197,8 @@ void Mesh::otaLaneStep() {
     if (L.pull_pending) {                               // target: the pull starts ON the lane
       L.pull_pending = false;
       oc.manager.set_clock(now);
-      oc.manager.pull(L.pull_mid, L.pull_target);
+      if (L.autolane) oc.manager.fetchNow(L.pull_mid, L.pull_target);   // no pull filter left behind
+      else oc.manager.pull(L.pull_mid, L.pull_target);
       oc.track_session(oc.manager.fetchState(), now);
     }
     _next_ota_tick = futureMillis(500);
@@ -156,14 +207,32 @@ void Mesh::otaLaneStep() {
 
   if (L.off_req) { otaLaneEnd(LN::E_OFF); return; }
   if ((int32_t)(now - L.end_at) >= 0) { otaLaneEnd(LN::E_TIMEOUT); return; }
+  // An automatic lane was agreed seconds ago, so the other side should be there almost at once; don't sit
+  // deaf on the lane for minutes if it never showed (its OK/ASK was lost, or it couldn't retune).
+  if (L.autolane && !L.heard && (uint32_t)(now - L.on_at) > OTA_AUTOLANE_FIRST_MS) { otaLaneEnd(LN::E_IDLE); return; }
   if (L.role == LN::FETCH) {
+    if (L.bye_sent) {                                   // autolane: leave once the goodbye has been sent
+      if (_mgr->getOutboundTotal() != 0 && (uint32_t)(now - L.bye_at) < 3000) return;
+      otaLaneEnd(L.bye_why); return;
+    }
     ota::OtaManager::FetchState fs = oc.manager.fetchState();
-    if (fs == ota::OtaManager::COMPLETE) { otaLaneEnd(LN::E_DONE); return; }
-    if (fs == ota::OtaManager::FAILED)   { otaLaneEnd(LN::E_FAILED); return; }
-    if (fs == ota::OtaManager::IDLE || fs == ota::OtaManager::PAUSED) { otaLaneEnd(LN::E_STOPPED); return; }
-    if ((uint32_t)(now - L.last_rx) > OTA_LANE_FETCH_IDLE_MS) { otaLaneEnd(LN::E_IDLE); return; }
-  } else {   // SERVE: wait (up to the timeout) for a fetcher; once one has been served, go home when quiet
-    if (L.heard && (uint32_t)(now - L.last_rx) > OTA_LANE_SERVE_IDLE_MS) { otaLaneEnd(LN::E_IDLE); return; }
+    uint8_t why = 0;
+    if (fs == ota::OtaManager::COMPLETE) why = LN::E_DONE;
+    else if (fs == ota::OtaManager::FAILED) why = LN::E_FAILED;
+    else if (fs == ota::OtaManager::IDLE || fs == ota::OtaManager::PAUSED) why = LN::E_STOPPED;
+    else if ((uint32_t)(now - L.last_rx) > OTA_LANE_FETCH_IDLE_MS) why = LN::E_IDLE;
+    if (!why) return;
+    if (L.autolane) {                                   // say DONE on the lane so the server goes home now
+      oc.manager.set_clock(now);
+      oc.manager.lane_bye();
+      L.bye_sent = true; L.bye_at = now; L.bye_why = why;
+      return;
+    }
+    otaLaneEnd(why); return;
+  } else {
+    if (L.autolane && oc.manager.takeServePeerLeft()) { otaLaneEnd(LN::E_DONE); return; }   // SERVE: wait (up to the timeout) for a fetcher; once one has been served, go home when quiet
+    uint32_t idle = L.autolane ? OTA_AUTOLANE_SERVE_IDLE_MS : OTA_LANE_SERVE_IDLE_MS;
+    if (L.heard && (uint32_t)(now - L.last_rx) > idle) { otaLaneEnd(LN::E_IDLE); return; }
   }
 }
 #endif
@@ -202,6 +271,7 @@ void Mesh::loop() {
       }
     }
     ota::ota_ctx().manager.set_clock(_ms->getMillis());   // for discovery jitter/ages + the pending-query timer
+    ota::ota_ctx().manager.set_wallclock(_rtc->getCurrentTime());   // autolane time window
     ota::ota_ctx().manager.loop();         // re-request still-missing OTA blocks + fire scheduled queries
     // The tick doubles as the stall-retry timer (a REQ is re-sent only on a tick that saw no progress). On
     // the shared channel 3 s keeps retry traffic gentle; on a private direct lane, wait only a few max-size
@@ -218,7 +288,8 @@ void Mesh::loop() {
     ota::OtaContext& oc = ota::ota_ctx();
     bool in_burst = _ota_announce_count < OTA_ANNOUNCE_BURST;
     uint32_t mins = oc.manager.advert_mins();     // periodic cadence in minutes; 0 = disabled (boot burst only)
-    if (in_burst || mins != 0) {
+    if (in_burst || mins != 0 || _ota_announce_now) {
+      _ota_announce_now = false;
       // To be discoverable as a source of our OWN firmware, set up flash-backed self-serve once; then the
       // beacon (announce) advertises our served set and peers can QUERY + fetch it.
       if (!oc.serving) oc.serving = ota::ota_serve_self(oc, 0);
@@ -234,11 +305,23 @@ void Mesh::loop() {
   }
   {   // auto-install (once per COMPLETE fetch): only signed images, and apply_fetched enforces trust
     ota::OtaContext& oc = ota::ota_ctx();
-    if (oc.manager.fetchState() != ota::OtaManager::COMPLETE) {
+    bool complete = oc.manager.fetchState() == ota::OtaManager::COMPLETE;
+    if (complete && !_ota_was_complete) {
+      _ota_complete_at = _ms->getMillis();
+      // autolane: tell the neighbours we have it now (the regular beacon may be up to a day away), so the
+      // next hop can ask us for a lane. Jittered so a cluster that finished together doesn't beacon at once.
+      if (oc.manager.autolaneActive()) {
+        _next_ota_announce = futureMillis(5000 + _rng->nextInt(0, 10000));
+        _ota_announce_now = true;
+      }
+    }
+    _ota_was_complete = complete;
+    if (!complete) {
       _ota_autoinstall_tried = false;
     } else if (!_ota_autoinstall_tried && !oc.apply_pending
                && oc.autoinstall == ota::OtaContext::AUTOINSTALL_TRUSTED
-               && oc.manager.fetched_is_signed()) {
+               && oc.manager.fetched_is_signed()
+               && !otaInstallHeldForSharing()) {
       _ota_autoinstall_tried = true;
       char msg[100];
       oc.apply_fetched(msg);   // arms + sets apply_pending only if signed & allowlisted; refused otherwise
@@ -573,6 +656,8 @@ DispatcherAction Mesh::onRecvPacket(Packet* pkt) {
       if (!seen) _tables->markSeen(pkt);   // test-and-set: record it so we re-flood this copy at most once
       if (ota::ota_ctx().lane.on_air) { ota::ota_ctx().lane.last_rx = _ms->getMillis(); ota::ota_ctx().lane.heard = true; }
       ota::ota_ctx().manager.set_clock(_ms->getMillis());                 // discovery jitter/ages
+      ota::ota_ctx().manager.set_wallclock(_rtc->getCurrentTime());       // autolane time window
+      ota::ota_ctx().manager.set_rx_hops(n);                              // autolane: neighbours only
       ota::ota_ctx().manager.on_message(pkt->payload, pkt->payload_len);  // central OTA receive (beacon/query/
                                                                          // have/manifest/data/proof; all roles)
       ota::ota_ctx().track_session(ota::ota_ctx().manager.fetchState(), _ms->getMillis());
@@ -580,7 +665,9 @@ DispatcherAction Mesh::onRecvPacket(Packet* pkt) {
       // Re-flood at the LOWEST priority and only while still under the hop limit, so OTA never competes with
       // mesh traffic. The free-pool guard keeps heavy OTA from monopolising the shared packet pool — dropping
       // a relay is safe (OTA is best-effort; the source retries).
-      if (!seen && pkt->isRouteFlood() && !pkt->isMarkedDoNotRetransmit()
+      // Lane handshakes (OTA_LANE) are between direct neighbours only and are never relayed.
+      bool lane_msg = pkt->payload_len > 0 && pkt->payload[0] == ota::OTA_LANE;
+      if (!seen && !lane_msg && pkt->isRouteFlood() && !pkt->isMarkedDoNotRetransmit()
           && n < getOtaHopLimit()
           && (n + 1) * pkt->getPathHashSize() <= MAX_PATH_SIZE
           && _mgr->getFreeCount() > OTA_FWD_MIN_FREE

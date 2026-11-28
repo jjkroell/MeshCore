@@ -85,6 +85,7 @@ enum OtaMsgType : uint8_t {
   OTA_PROOF        = 0x09,   // the merkle proof for one block
   OTA_GET_LEAVES   = 0x0A,   // request the target's merkle leaves[] (motatool warm-start; bitmap-fragmented)
   OTA_LEAVES       = 0x0B,   // a fragment of the leaves[] array (for host-side seed leaf-diff)
+  OTA_LANE         = 0x0C,   // automatic fast-lane handshake (ASK/OK/BUSY/DONE) between direct neighbours
 };
 
 static const uint16_t OTA_DEFAULT_BLOCK_SIZE = 1024;

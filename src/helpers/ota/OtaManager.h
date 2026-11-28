@@ -104,6 +104,25 @@ typedef bool (*ServeReadFn)(void* ctx, uint32_t off, uint8_t* buf, uint32_t len)
 #ifndef OTA_SERVE_SUPPRESS_MS
 #define OTA_SERVE_SUPPRESS_MS 1500  // don't re-serve a block whose DATA we just overheard another holder send
 #endif                              // (so multiple sources of the same mota don't duplicate-broadcast it)
+// ---- automatic fast lane (see "autolane" below) ----
+#ifndef OTA_AL_ASK_TIMEOUT_MS
+#define OTA_AL_ASK_TIMEOUT_MS 7000     // no OK/BUSY this long after an ASK -> ask again
+#endif
+#ifndef OTA_AL_ASKS_PER_ROUND
+#define OTA_AL_ASKS_PER_ROUND 3        // ASKs per round before backing off
+#endif
+#ifndef OTA_AL_NOREPLY_ROUNDS
+#define OTA_AL_NOREPLY_ROUNDS 4        // silent rounds before deciding the neighbour can't do lanes (old fw)
+#endif                                 // and falling back to a normal home-channel fetch from it
+#ifndef OTA_AL_BACKOFF_MS
+#define OTA_AL_BACKOFF_MS 180000UL     // wait before the next round (+ up to the same again, random)
+#endif
+#ifndef OTA_AL_HOLD_ASK_MS
+#define OTA_AL_HOLD_ASK_MS 20000UL     // overheard someone else's ASK: hold off this long (their OK may follow)
+#endif
+#ifndef OTA_AL_HOLD_MAX_MINS
+#define OTA_AL_HOLD_MAX_MINS 15        // overheard an OK: hold off until their DONE, or this many minutes
+#endif
 #ifndef OTA_FRAG_DATA
 #define OTA_FRAG_DATA 160           // data bytes per DATA fragment (<= MAX_PACKET_PAYLOAD - 9-byte header)
 #endif
@@ -271,6 +290,63 @@ public:
   // This node's id (pubkey[0:4]), stamped into adverts we send so receivers can count distinct seeders.
   void set_seeder_id(const uint8_t* id4) { if (id4) for (int i = 0; i < 4; i++) _seeder_id[i] = id4[i]; }
 
+  // --- automatic fast lane ("autolane") ---  With autolane on, an auto-fetch does not start on the home
+  // channel. Instead the node asks the DIRECT neighbour that has the update (OTA_LANE ASK) to meet it on
+  // one of its approved lanes; on OK both call the lane starter (the Mesh adapter retunes, runs the
+  // transfer, comes home and calls on_lane_end, which sends DONE). Updates therefore spread hop by hop:
+  // a node never auto-fetches from a source that isn't a direct neighbour, it waits until one of its
+  // neighbours has the update. One lane at a time per node, and nodes that overhear another pair's ASK/OK
+  // hold off until that pair's DONE. Manual `ota pull` / `ota lane` are unaffected.
+  // role: 1 = fetch, 2 = serve (== OtaContext::Lane::Role). Returns false if the node can't start a lane now.
+  typedef bool (*OtaLaneStartFn)(void* ctx, uint8_t role, const LaneSpec& lane, const uint8_t* mid, uint32_t target);
+  static const uint8_t LANE_ROLE_FETCH = 1, LANE_ROLE_SERVE = 2;
+  void set_lane_starter(OtaLaneStartFn fn) { _lane_start = fn; }
+  void set_autolane(bool on) { _autolane = on; if (!on) alReset(); }
+  bool autolane() const { return _autolane; }
+  bool autolaneActive() const { return _autolane && _n_lanes > 0 && _lane_start != nullptr; }
+  bool set_lanes(const LaneSpec* l, uint8_t n) {
+    if (n > OTA_MAX_LANES) return false;
+    for (uint8_t i = 0; i < n; i++) if (!lane_valid(l[i])) return false;
+    for (uint8_t i = 0; i < n; i++) _lanes[i] = l[i];
+    _n_lanes = n; if (!n) alReset();
+    return true;
+  }
+  uint8_t laneCount() const { return _n_lanes; }
+  const LaneSpec* laneAt(uint8_t i) const { return i < _n_lanes ? &_lanes[i] : nullptr; }
+  void set_lane_window(bool on, uint8_t start, uint8_t end, int8_t utc_off) {
+    _win_on = on; _win_start = start; _win_end = end; _win_utc = utc_off;
+  }
+  bool laneWindowOn() const { return _win_on; }
+  uint8_t laneWindowStart() const { return _win_start; }
+  uint8_t laneWindowEnd() const { return _win_end; }
+  int8_t laneWindowUtc() const { return _win_utc; }
+  bool laneWindowOpen() const { return ota_lane_window_open(_wall, _win_on, _win_start, _win_end, _win_utc); }
+  void set_wallclock(uint32_t epoch) { _wall = epoch; }        // UTC seconds (RTC), for the window
+  // Hops the message about to be fed to on_message() travelled (0 = heard directly). The Mesh adapter sets
+  // it per packet; direct frames are always 0. Lane handshakes are only honoured from direct neighbours.
+  void set_rx_hops(uint8_t h) { _rx_hops = h; }
+  // Called by the Mesh adapter once an AUTOMATIC lane has ended and the radio is back on its saved settings.
+  void on_lane_end(uint8_t role, bool fetch_complete);
+  // Fetch side, still ON the lane: tell the server we're leaving (DONE on the lane), so it goes home at once
+  // instead of idling there while the next hop's lane may already be starting on the same frequency.
+  void lane_bye();
+  // Serve side: our fetcher said goodbye on the lane (Mesh ends the serve lane). Clears the flag.
+  bool takeServePeerLeft() { bool r = _al_peer_left; _al_peer_left = false; return r; }
+  // Begin fetching `mid` now with no pull filter (the fetch half of an auto lane, started once on the lane).
+  void fetchNow(const uint8_t* mid, uint32_t target) { startFetch(mid, target); }
+  enum AlState : uint8_t { AL_IDLE = 0, AL_ASKING, AL_WAIT, AL_LANE };
+  uint8_t alState() const { return _al_state; }
+  const uint8_t* alPeer() const { return _al_peer; }
+  const uint8_t* alMid() const { return _al_mid; }
+  uint8_t alLastReason() const { return _al_reason; }
+  uint32_t alNextInMs() const { return (_al_state == AL_WAIT || _al_state == AL_ASKING) && (int32_t)(_al_next - _now_ms) > 0 ? _al_next - _now_ms : 0; }
+  bool alServing() const { return _al_serving; }
+  bool alHeld() const { return _hold_until && (int32_t)(_hold_until - _now_ms) > 0; }
+  uint32_t alHoldLeftMs() const { return alHeld() ? _hold_until - _now_ms : 0; }
+  uint32_t lastLaneServedMs() const { return _al_served_ms; }   // last time this node served on an auto lane
+  uint16_t lanesServed() const { return _al_n_served; }
+  uint16_t lanesFetched() const { return _al_n_fetched; }
+
   // Feed one received OTA message. `via_direct` = it arrived as a direct frame (fast lane), not a packet.
   void on_message(const uint8_t* msg, uint16_t len, bool via_direct = false);
 
@@ -326,6 +402,15 @@ public:
 private:
   void emit(const uint8_t* b, uint16_t n, bool flood) { if (_send && n) _send(_ctx, b, n, flood); }
   void handleAdv(const uint8_t* m, uint16_t n);     // beacon -> sources table (+ query if interested)
+  void handleLane(const uint8_t* m, uint16_t n);    // autolane handshake (ASK/OK/BUSY/DONE)
+  void considerFetch(const uint8_t* mid, uint32_t target, const uint8_t* src, bool src_direct);
+  void alTry();                                     // ask the chosen neighbour (or wait: window / hold)
+  void alTick();                                    // timeouts + retries (from loop)
+  void alWait(uint32_t ms, uint8_t reason);         // back off, then alTry again
+  void alFallback();                                // neighbour can't do lanes: normal home-channel fetch
+  void alReset() { _al_state = AL_IDLE; _al_tries = 0; _al_rounds = 0; _al_spec = 0; }
+  void sendLane(uint8_t kind, const uint8_t* to, const uint8_t* mid, const LaneSpec& l, uint8_t reason);
+  bool sourceDirect(const uint8_t* seeder) const;   // heard this source's own beacon/catalog at 0 hops
   void handleQuery(const uint8_t* m, uint16_t n);   // serve: reply OTA_HAVE catalog
   void handleHave(const uint8_t* m, uint16_t n);    // peer: catalog rows (+ startFetch if a row matches)
   void handleGetManifest(const uint8_t* m, uint16_t n);
@@ -449,7 +534,8 @@ private:
   uint32_t   _diff_idx = 0;                    // next block index to diff against the seed
 
   // discovery: heard sources (beacon senders) + the catalog assembled from their OTA_HAVE replies
-  struct Source { uint8_t seeder[4]; uint8_t digest[4]; uint8_t n_motas; uint32_t last_ms; bool have_catalog; };
+  struct Source { uint8_t seeder[4]; uint8_t digest[4]; uint8_t n_motas; uint32_t last_ms; bool have_catalog;
+                  bool direct; uint32_t direct_ms; };   // heard it at 0 hops (a direct neighbour), and when
   Source     _sources[OTA_MAX_SOURCES];
   uint8_t    _n_src = 0;
   CatRow     _catalog[OTA_MAX_CATALOG];
@@ -460,6 +546,34 @@ private:
   uint8_t    _pq_seeder[4] = {0};
   uint8_t    _pq_digest[4] = {0};
   uint32_t   _pq_at = 0;                         // _now_ms deadline to actually send the query
+
+  // autolane
+  OtaLaneStartFn _lane_start = nullptr;
+  bool       _autolane = false;
+  LaneSpec   _lanes[OTA_MAX_LANES];
+  uint8_t    _n_lanes = 0;
+  bool       _win_on = false;
+  uint8_t    _win_start = 0, _win_end = 0;
+  int8_t     _win_utc = 0;
+  uint32_t   _wall = 0;                          // RTC epoch (UTC s)
+  uint8_t    _rx_hops = 0;                       // hops of the message being handled
+  uint8_t    _al_state = AL_IDLE;                // fetch side of the handshake
+  uint8_t    _al_mid[4] = {0}, _al_peer[4] = {0};
+  uint32_t   _al_target = 0;
+  uint8_t    _al_spec = 0;                       // which of our lanes we're proposing
+  uint8_t    _al_tries = 0, _al_rounds = 0;      // ASKs this round / silent rounds so far
+  uint8_t    _al_reason = LANE_R_NONE;           // last BUSY reason heard (or why we're waiting)
+  uint32_t   _al_next = 0;                       // ASKING: reply deadline; WAIT: when to try again
+  bool       _al_serving = false;                // serve side: an auto lane we accepted is in progress
+  bool       _al_peer_left = false;              // serve side: our fetcher said DONE on the lane
+  uint8_t    _al_serve_peer[4] = {0}, _al_serve_mid[4] = {0};
+  LaneSpec   _al_serve_lane = {0, 0, 0, 0, 0};
+  uint32_t   _al_served_ms = 0;
+  uint16_t   _al_n_served = 0, _al_n_fetched = 0;
+  uint8_t    _nolane_mid[4] = {0}, _nolane_peer[4] = {0};   // this neighbour can't do lanes: fetch normally
+  bool       _nolane_set = false;
+  uint32_t   _hold_until = 0;                    // overheard another pair's lane: no lanes of ours until then
+  uint8_t    _hold_a[4] = {0}, _hold_b[4] = {0};
 };
 
 } // namespace ota

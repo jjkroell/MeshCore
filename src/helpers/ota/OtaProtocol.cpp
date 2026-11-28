@@ -37,6 +37,23 @@ bool decode_adv(const uint8_t* buf, uint16_t len, AdvMsg& m) {
   return r.ok;
 }
 
+uint16_t encode_lane(uint8_t* buf, uint16_t cap, const LaneMsg& m) {
+  uint8_t lp[OTA_LANE_PACKED]; lane_pack(lp, m.lane);
+  W w(buf, cap); w.u8(OTA_LANE); w.u8(m.kind); w.raw(m.to, 4); w.raw(m.from, 4); w.raw(m.mid, 4);
+  w.raw(lp, OTA_LANE_PACKED); w.u8(m.reason);
+  return w.ok ? w.n : 0;
+}
+bool decode_lane(const uint8_t* buf, uint16_t len, LaneMsg& m) {
+  R r(buf, len); if (r.u8() != OTA_LANE) return false;
+  m.kind = r.u8();
+  const uint8_t* t = r.raw(4); if (t) memcpy(m.to, t, 4);
+  const uint8_t* f = r.raw(4); if (f) memcpy(m.from, f, 4);
+  const uint8_t* d = r.raw(4); if (d) memcpy(m.mid, d, 4);
+  const uint8_t* l = r.raw(OTA_LANE_PACKED); if (l) m.lane = lane_unpack(l);
+  m.reason = r.u8();
+  return r.ok && m.kind >= LANE_ASK && m.kind <= LANE_DONE;
+}
+
 uint16_t encode_query(uint8_t* buf, uint16_t cap, const QueryMsg& m) {
   W w(buf, cap); w.u8(OTA_QUERY); w.raw(m.seeder_id, 4); w.raw(m.set_digest, 4); w.u32(m.filter_target);
   return w.ok ? w.n : 0;

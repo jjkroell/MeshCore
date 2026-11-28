@@ -110,8 +110,8 @@ bool handle_ota_command(const char* command, char* reply, mesh::MainBoard& board
   // ---- help: list the commands in plain words (aliases in parentheses) ----
   if (is_cmd(a, "help|?|h", &rest)) {
     snprintf(reply, 160,
-      "OTA: status | stats=admin ids/hashes | ls=find updates | get <#>=download | install | cancel | "
-      "lane | announce | self | folder | config | key. Try `ota ls`.");
+      "OTA: status | stats=admin | ls=find updates | get <#>=download | install | cancel | "
+      "lane | autolane | announce | self | folder | config | key. Try `ota ls`.");
 
   // ---- inventory dashboard: running fw (self), the one fetch session, serving state ----
   } else if (*a == 0 || is_cmd(a, "status|st", &rest)) {
@@ -314,6 +314,44 @@ bool handle_ota_command(const char* command, char* reply, mesh::MainBoard& board
                by_id ? " — by id, not in `ota ls`" : "");
     }
 
+  // ---- automatic fast lane: settings + what it's doing now (`ota autolane`, `ota autolane lanes`) ----
+  } else if (is_cmd(a, "autolane|al", &rest)) {
+    OtaManager& m = c.manager;
+    if (strcmp(rest, "lanes") != 0) {
+      static const char* const ST[] = {"idle", "asking", "waiting", "on lane"};
+      static const char* const RS[] = {"", "busy", "window", "no shared lane", "doesn't have it", "autolane off",
+                                       "lane nearby", "unfinished"};
+      char win[24];
+      if (m.laneWindowOn()) snprintf(win, sizeof win, "%02u-%02u UTC%+d %s", (unsigned)m.laneWindowStart(),
+                                     (unsigned)m.laneWindowEnd(), (int)m.laneWindowUtc(), m.laneWindowOpen() ? "open" : "shut");
+      else strcpy(win, "any time");
+      int n = snprintf(reply, 160, "autolane %s | lanes:%u | %s | ", m.autolane() ? "on" : "off",
+                       (unsigned)m.laneCount(), win);
+      uint8_t st = m.alState();
+      if (m.alServing()) {
+        n += snprintf(reply + n, 160 - n, "serving a neighbour");
+      } else if (st == OtaManager::AL_IDLE) {
+        n += snprintf(reply + n, 160 - n, "idle");
+      } else {
+        char peer[9], mid[9];
+        mesh::Utils::toHex(peer, m.alPeer(), 4); mesh::Utils::toHex(mid, m.alMid(), 4);
+        n += snprintf(reply + n, 160 - n, "%s %s from %s", ST[st < 4 ? st : 0], mid, peer);
+      }
+      uint8_t r = m.alLastReason();
+      if (r && r < 8 && n < 130) n += snprintf(reply + n, 160 - n, " (%s)", RS[r]);
+      if (m.alNextInMs() && n < 140) n += snprintf(reply + n, 160 - n, " %us", (unsigned)(m.alNextInMs() / 1000));
+      if (m.alHeld() && n < 135) n += snprintf(reply + n, 160 - n, " | hold %us", (unsigned)(m.alHoldLeftMs() / 1000));
+      if (n < 130) snprintf(reply + n, 160 - n, " | done:%u served:%u", (unsigned)m.lanesFetched(), (unsigned)m.lanesServed());
+    } else {                                          // `ota autolane lanes`: the approved list
+      int n = snprintf(reply, 160, "lanes:");
+      for (uint8_t i = 0; i < m.laneCount() && n < 120; i++) {
+        const LaneSpec* l = m.laneAt(i);
+        n += snprintf(reply + n, 160 - n, " %u.%03u/%g/SF%u/CR%u/%um", (unsigned)(l->f_khz / 1000), (unsigned)(l->f_khz % 1000),
+                      (double)lane_bw(*l), (unsigned)l->sf, (unsigned)l->cr, (unsigned)l->mins);
+      }
+      if (m.laneCount() == 0) strcpy(reply, "no lanes approved (ota config lanes F,BW,SF,CR[,MIN][;...])");
+    }
+
   // ---- fast lane (seeder side, or status): `ota lane F,BW,SF,CR[,MIN]` | `ota lane off` | `ota lane` ----
   } else if (is_cmd(a, "lane", &rest)) {
     typedef OtaContext::Lane LN;
@@ -458,6 +496,45 @@ bool handle_ota_command(const char* command, char* reply, mesh::MainBoard& board
       else c.manager.set_max_hops((uint8_t)h);
       c.config_dirty = true;
       sprintf(reply, "OK OTA reach = %ld hop%s (saved)%s", h, h == 1 ? "" : "s", h == 0 ? " — direct only" : "");
+    } else if (strncmp(p, "autolane ", 9) == 0) {       // automatic fast lane on/off
+      const char* v = p + 9;
+      bool on = strncmp(v, "on", 2) == 0;
+      if (!on && strncmp(v, "off", 3) != 0) { strcpy(reply, "ERR usage: ota config autolane <on|off>"); return true; }
+      if (on && !c.lane_supported) { strcpy(reply, "ERR this firmware can't retune for OTA (repeater only)"); return true; }
+      c.manager.set_autolane(on); c.config_dirty = true;
+      if (on && c.manager.laneCount() == 0)
+        strcpy(reply, "OK autolane on (saved) — no lanes approved yet: ota config lanes F,BW,SF,CR[,MIN][;...]");
+      else
+        sprintf(reply, "OK autolane %s (saved)", on ? "on" : "off");
+    } else if (strncmp(p, "lanes ", 6) == 0) {          // approved lanes for autolane (all-or-nothing)
+      const char* v = p + 6;
+      if (strncmp(v, "off", 3) == 0 || strncmp(v, "none", 4) == 0) {
+        c.manager.set_lanes(nullptr, 0); c.config_dirty = true; strcpy(reply, "OK no lanes approved (saved)");
+        return true;
+      }
+      LaneSpec ls[OTA_MAX_LANES];
+      int n = ota_parse_lane_list(v, ls, OTA_MAX_LANES);
+      if (n < 1 || !c.manager.set_lanes(ls, (uint8_t)n)) {
+        strcpy(reply, "ERR usage: ota config lanes F,BW,SF,CR[,MIN][;F,BW,SF,CR[,MIN]] (max 3) | off");
+        return true;
+      }
+      c.config_dirty = true;
+      sprintf(reply, "OK %d lane%s approved (saved)", n, n == 1 ? "" : "s");
+    } else if (strncmp(p, "lanewin ", 8) == 0) {        // time window for AUTOMATIC lanes (local hours)
+      const char* v = p + 8;
+      if (strncmp(v, "off", 3) == 0) {
+        c.manager.set_lane_window(false, 0, 0, 0); c.config_dirty = true;
+        strcpy(reply, "OK lane window off: auto lanes any time (saved)");
+        return true;
+      }
+      uint8_t a, b; int8_t o;
+      if (!ota_parse_window(v, a, b, o)) {
+        strcpy(reply, "ERR usage: ota config lanewin <start>-<end> [utc offset] | off   e.g. 2-5 -8");
+        return true;
+      }
+      c.manager.set_lane_window(true, a, b, o); c.config_dirty = true;
+      sprintf(reply, "OK auto lanes only %02u:00-%02u:00 UTC%+d (saved)%s", (unsigned)a, (unsigned)b, (int)o,
+              c.manager.laneWindowOpen() ? " — open now" : " — closed now");
     } else {                                            // show current policy
       uint8_t af = c.manager.autofetch();
       sprintf(reply, "ota config: autofetch=%s autoinstall=%s checkpoint=%u advert=%umin hops=%u keys=%u  (persisted)",

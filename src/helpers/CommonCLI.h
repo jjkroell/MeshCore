@@ -79,6 +79,13 @@ public:
   uint16_t ota_checkpoint_blocks = 0; // resume checkpoint cadence (blocks); 0=never. Default 4 (runtime-tunable)
   uint16_t ota_advert_interval = 0;   // OTA beacon re-advertise cadence (mins); 0=off. Default 1440 (24h, tunable)
   uint8_t ota_max_hops = 0;           // OTA flood reach in hops; 0=direct only. Default 3 (runtime-tunable)
+  // automatic fast lane (all zero = off, no lanes, no window)
+  uint8_t ota_autolane = 0;           // 1 = negotiate lanes with neighbours for auto-fetched updates
+  uint8_t ota_lane_count = 0;         // approved lanes below (<= OTA_MAX_LANES)
+  uint8_t ota_lanes[30];              // 3 x packed LaneSpec (10 B: f_khz u32, bw10 u16, sf, cr, mins u16)
+  uint8_t ota_win_on = 0;             // 1 = auto lanes only inside the window below
+  uint8_t ota_win_start = 0, ota_win_end = 0;   // local hours [start, end)
+  int8_t  ota_win_utc = 0;            // local = UTC + this (hours)
 
 private:
   class RadioPrefs : public ConfigSerializer {
@@ -192,6 +199,13 @@ private:
       def("ckpt", _parent->ota_checkpoint_blocks);
       def("adv_int", _parent->ota_advert_interval);
       def("max_hops", _parent->ota_max_hops);
+      def("autolane", _parent->ota_autolane);
+      def("n_lanes", _parent->ota_lane_count);
+      def("lanes", _parent->ota_lanes, sizeof(_parent->ota_lanes));
+      def("win_on", _parent->ota_win_on);
+      def("win_start", _parent->ota_win_start);
+      def("win_end", _parent->ota_win_end);
+      def("win_utc", _parent->ota_win_utc);
     }
   public:
     OtaPrefs(NodePrefs* parent) : _parent(parent) { }
@@ -226,6 +240,7 @@ public:
     bridge_secret[0] = 0;
     owner_info[0] = 0;
     memset(ota_signers, 0, sizeof(ota_signers));
+    memset(ota_lanes, 0, sizeof(ota_lanes));
   }
 };
 

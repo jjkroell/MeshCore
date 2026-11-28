@@ -226,6 +226,45 @@ you've added the signer's key (next section) and you trust them to push updates 
 
 ---
 
+## Optional: spread updates automatically on fast lanes (repeaters)
+
+For repeaters in hard-to-reach places. With **autolane** on, a repeater that wants an update doesn't trickle
+it in over your mesh channel. It asks the **neighbouring repeater that has it** to meet it on a clear lane
+(see 3b), they transfer at full speed, and both come back by themselves. Then that repeater offers the
+update to *its* neighbours the same way, so the update walks outward one hop at a time.
+
+```
+ota config autolane on                               # take part (repeaters only)
+ota config lanes 915.5,500,5,5,20; 920,500,5,5,20    # lanes this repeater may use (up to 3), F,BW,SF,CR,MIN
+ota config lanewin 2-5 -8                            # only between 02:00 and 05:00, at UTC-8 (PST)
+ota config lanewin off                               # any time of day
+ota autolane                                         # what it's doing now
+ota autolane lanes                                   # the approved lanes
+```
+
+Turn it on together with `ota config autofetch signed` (it only changes **how** an auto-download travels).
+
+How it behaves:
+
+- **Only direct neighbours.** A repeater only asks a neighbour it hears directly. If the update is further
+  away, it waits until one of its neighbours has it.
+- **One at a time.** A repeater serves one neighbour at a time. Every repeater that overhears another pair
+  arranging a lane holds off until that pair says it's done, so only one lane runs per neighbourhood.
+- **Only your lanes.** A repeater only ever moves to a lane on **its own** list. Give all your repeaters the
+  same list. If two lists share no lane, they fall back to the normal slow download.
+- **The time window.** Outside the window no automatic lanes start (a lane already running finishes). The
+  repeater's clock must be set: with a window and no clock, it never starts a lane. Manual `ota lane` and
+  `ota get ... F,BW,SF,CR` ignore the window. The UTC offset is fixed, so change it when the clocks change.
+- **While on a lane the repeater is not repeating your mesh.** A typical delta takes well under a minute
+  at SF5, but use the window to keep it to quiet hours.
+- **Pass it on before installing.** With autolane and `autoinstall trusted` both on, a repeater that just
+  finished keeps the update and offers it for 15 minutes after the last neighbour asked for it (or until
+  the window closes) before installing. Once installed it can no longer hand that update on.
+- **Older firmware.** A neighbour without autolane answers nothing. After about 20 minutes of trying, the
+  repeater downloads from it the normal way.
+
+---
+
 ## Optional: only trust updates from specific people
 
 If you'll use auto-install, tell your node which signing keys to trust. The firmware author shares their
@@ -304,6 +343,9 @@ that only contains what changed). You get them by:
 | Install a finished download | `ota install` |
 | Turn on auto-download | `ota config autofetch any` |
 | Turn on auto-install (trusted only) | `ota config autoinstall trusted` |
+| Spread updates on lanes automatically (repeaters) | `ota config autolane on` + `ota config lanes …` |
+| Only allow automatic lanes at night | `ota config lanewin 2-5 -8` |
+| What is autolane doing? | `ota autolane` |
 | Trust a signer | `ota key add <hex>` |
 | Relay a folder (gateway) | `ota folder on` + the seeder daemon |
 | List what I'm offering | `ota folder` |
