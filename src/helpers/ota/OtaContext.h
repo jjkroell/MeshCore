@@ -10,6 +10,7 @@
 #include "OtaFormat.h"
 #include "OtaSelf.h"          // ota_self_firmware() — prefer self-describing EndF identity at begin()
 #include "OtaBlInfo.h"        // bootloader OTA-apply capability marker (nRF52); cached after first read
+#include "OtaSign.h"          // `ota sign`: the desk radio signs an update manifest with its own key
 #if defined(NRF52_PLATFORM) && defined(OTA_FLASH_STORE)
   #include "OtaStoreFlashNrf52.h"
 #elif defined(ESP32_PLATFORM) && defined(OTA_FLASH_STORE)
@@ -205,6 +206,15 @@ struct OtaContext {
     uint8_t  bye_why = 0;
   } lane;
   bool lane_supported = false;     // set by Mesh::begin(): this firmware can retune its radio at runtime
+
+  // ---- `ota sign`: sign an update manifest with this node's identity key (USB serial only) ----
+  typedef void (*SignFn)(void* ctx, uint8_t* sig, const uint8_t* msg, int len);
+  SignFn         sign_fn = nullptr;       // set by Mesh::begin() (LocalIdentity::sign)
+  void*          sign_ctx = nullptr;
+  const uint8_t* sign_pub = nullptr;      // this node's public key (32 B)
+  uint8_t        sign_buf[MOTA_SIGNED_LEN];
+  uint16_t       sign_len = 0;
+  bool           cli_local = false;       // CommonCLI: the command being handled came over USB serial
 
   static bool parse_lane_spec(const char* s, float& f, float& bw, uint8_t& sf, uint8_t& cr, uint16_t& mins) {
     return ota_parse_lane_spec(s, f, bw, sf, cr, mins);

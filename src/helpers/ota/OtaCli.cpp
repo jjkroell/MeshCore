@@ -110,8 +110,8 @@ bool handle_ota_command(const char* command, char* reply, mesh::MainBoard& board
   // ---- help: list the commands in plain words (aliases in parentheses) ----
   if (is_cmd(a, "help|?|h", &rest)) {
     snprintf(reply, 160,
-      "OTA: status | stats=admin | ls=find updates | get <#>=download | install | cancel | "
-      "lane | autolane | announce | self | folder | config | key. Try `ota ls`.");
+      "OTA: status | stats | ls=find updates | get <#>=download | install | cancel | "
+      "lane | autolane | announce | self | folder | config | key | sign. Try `ota ls`.");
 
   // ---- inventory dashboard: running fw (self), the one fetch session, serving state ----
   } else if (*a == 0 || is_cmd(a, "status|st", &rest)) {
@@ -312,6 +312,44 @@ bool handle_ota_command(const char* command, char* reply, mesh::MainBoard& board
       c.manager.pull(selmid, seltgt, validate);              // sets want + begins the manifest fetch now
       snprintf(reply, 160, "OK pulling mid=%s -> %s (low priority)%s", midhx, dname,
                by_id ? " — by id, not in `ota ls`" : "");
+    }
+
+  // ---- `ota sign`: the desk radio signs an update manifest with its own key (private key never leaves it).
+  //      key = print our public key (what repeaters must trust); begin/add <hex>/end = sign 129 bytes, USB only.
+  } else if (is_cmd(a, "sign", &rest)) {
+    if (!c.sign_fn || !c.sign_pub) { strcpy(reply, "ERR this firmware can't sign"); return true; }
+    if (*rest == 0 || strcmp(rest, "key") == 0) {
+      char hx[65]; mesh::Utils::toHex(hx, c.sign_pub, 32);
+      snprintf(reply, 160, "signkey %s", hx);
+      return true;
+    }
+    if (!c.cli_local) { strcpy(reply, "ERR signing only over USB, on the radio itself"); return true; }
+    if (strcmp(rest, "begin") == 0) {
+      c.sign_len = 0; strcpy(reply, "OK send the manifest with `ota sign add <hex>`");
+    } else if (strncmp(rest, "add ", 4) == 0) {
+      const char* h = rest + 4;
+      size_t hl = strlen(h);
+      while (hl && (h[hl - 1] == ' ' || h[hl - 1] == '\r')) hl--;
+      size_t nb = hl / 2;
+      if (hl == 0 || (hl & 1) || nb > 64 || c.sign_len + nb > MOTA_SIGNED_LEN) {
+        c.sign_len = 0; strcpy(reply, "ERR bad chunk (even hex, <= 64 bytes, 129 total) - start again"); return true;
+      }
+      char tmp[129]; memcpy(tmp, h, hl); tmp[hl] = 0;
+      if (!mesh::Utils::fromHex(c.sign_buf + c.sign_len, (int)nb, tmp)) {
+        c.sign_len = 0; strcpy(reply, "ERR not hex - start again"); return true;
+      }
+      c.sign_len += (uint16_t)nb;
+      sprintf(reply, "OK %u/%u", (unsigned)c.sign_len, (unsigned)MOTA_SIGNED_LEN);
+    } else if (strcmp(rest, "end") == 0) {
+      const char* why = ota_sign_check(c.sign_buf, c.sign_len, c.sign_pub);
+      if (why) { snprintf(reply, 160, "ERR won't sign: %s", why); c.sign_len = 0; return true; }
+      uint8_t sig[64];
+      c.sign_fn(c.sign_ctx, sig, c.sign_buf, (int)c.sign_len);
+      c.sign_len = 0;
+      char hx[129]; mesh::Utils::toHex(hx, sig, 64);
+      snprintf(reply, 160, "sig %s", hx);
+    } else {
+      strcpy(reply, "ERR usage: ota sign [key] | begin | add <hex> | end");
     }
 
   // ---- automatic fast lane: settings + what it's doing now (`ota autolane`, `ota autolane lanes`) ----

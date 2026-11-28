@@ -267,6 +267,24 @@ How it behaves:
 
 ---
 
+## Signing with your desk radio (`ota sign`)
+
+The update page (ota.ve7kod.ca) has the radio plugged into your computer sign updates with the radio's own
+key. The private key never leaves the radio, and there is no key file to keep or lose.
+
+```
+ota sign key        # this radio's public key: add it to every repeater with `ota key add <hex>`
+```
+
+`ota sign begin` / `ota sign add <hex>` / `ota sign end` are what the page uses. They only work over USB
+on the radio itself (never by remote admin), and the radio only signs an update header that names it as the
+signer. The desk radio can be any board on your band: it only signs and passes the file along.
+
+Add the key to your repeaters **before** you need it: a repeater refuses to install an update signed by a
+key it doesn't trust, even by hand.
+
+---
+
 ## Optional: only trust updates from specific people
 
 If you'll use auto-install, tell your node which signing keys to trust. The firmware author shares their

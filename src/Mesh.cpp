@@ -96,6 +96,9 @@ void Mesh::begin() {
   ota::ota_ctx().lane_supported = otaCanRetune();
   ota::ota_ctx().manager.set_direct_sender(Mesh::otaSendDirectAdapter);   // same ctx (this) as the mesh sender
   ota::ota_ctx().manager.set_lane_starter(Mesh::otaLaneStartAdapter);     // autolane (off unless configured)
+  ota::ota_ctx().sign_fn = Mesh::otaSignAdapter;                          // `ota sign` (USB only, manifests only)
+  ota::ota_ctx().sign_ctx = this;
+  ota::ota_ctx().sign_pub = self_id.pub_key;
 #endif
 }
 
@@ -138,6 +141,10 @@ void Mesh::otaLaneEnd(uint8_t why) {
     oc.manager.set_clock(_ms->getMillis());
     oc.manager.on_lane_end(role, oc.manager.fetchState() == ota::OtaManager::COMPLETE);
   }
+}
+
+void Mesh::otaSignAdapter(void* ctx, uint8_t* sig, const uint8_t* msg, int len) {
+  ((Mesh*)ctx)->self_id.sign(sig, msg, len);
 }
 
 // autolane: the manager agreed a lane with a neighbour. Arm it exactly like the CLI does (retune ~2 s later,

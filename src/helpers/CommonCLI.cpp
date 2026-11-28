@@ -328,7 +328,9 @@ void CommonCLI::handleCommand(uint32_t sender_timestamp, char* command, char* re
       sprintf(reply, "%s", _board->getManufacturerName());
 #if defined(ENABLE_OTA)
     } else if (memcmp(command, "ota", 3) == 0 && (command[3] == 0 || command[3] == ' ')) {
+      mesh::ota::ota_ctx().cli_local = (sender_timestamp == 0);   // USB serial (remote admin has a timestamp)
       mesh::ota::handle_ota_command(command, reply, *_board);
+      mesh::ota::ota_ctx().cli_local = false;
       if (mesh::ota::ota_ctx().config_dirty) {        // a policy/key changed via the CLI -> persist it
         mesh::ota::OtaContext& c = mesh::ota::ota_ctx();
         _prefs->ota_autofetch = c.manager.autofetch();
