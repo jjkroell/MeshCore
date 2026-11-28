@@ -341,7 +341,8 @@ bool handle_ota_command(const char* command, char* reply, mesh::MainBoard& board
       if (r && r < 8 && n < 130) n += snprintf(reply + n, 160 - n, " (%s)", RS[r]);
       if (m.alNextInMs() && n < 140) n += snprintf(reply + n, 160 - n, " %us", (unsigned)(m.alNextInMs() / 1000));
       if (m.alHeld() && n < 135) n += snprintf(reply + n, 160 - n, " | hold %us", (unsigned)(m.alHoldLeftMs() / 1000));
-      if (n < 130) snprintf(reply + n, 160 - n, " | done:%u served:%u", (unsigned)m.lanesFetched(), (unsigned)m.lanesServed());
+      if (n < 125) n += snprintf(reply + n, 160 - n, " | done:%u served:%u", (unsigned)m.lanesFetched(), (unsigned)m.lanesServed());
+      if (m.laneQueueLen() && n < 150) snprintf(reply + n, 160 - n, " q:%u", (unsigned)m.laneQueueLen());
     } else {                                          // `ota autolane lanes`: the approved list
       int n = snprintf(reply, 160, "lanes:");
       for (uint8_t i = 0; i < m.laneCount() && n < 120; i++) {

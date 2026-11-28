@@ -395,7 +395,8 @@ OTA_PROOF:         manifest_id[4]  block_idx(uint16)  n_proof(1)  proof[]   # n_
 OTA_GET_LEAVES:    manifest_id[4]  want_mask(uint16)   # bit k = send leaves fragment k; 0xFFFF = all
 OTA_LEAVES:        manifest_id[4]  frag_idx(1)  frag_total(1)  bytes[]      # up to OTA_LEAVES_FRAG=176 leaf bytes
 OTA_LANE:          kind(1) to[4] from[4] mid[4] lane(10) reason(1)            # lane = f_khz u32, bw u16 (10 Hz units), sf, cr, mins u16
-                   kind: 1 ASK, 2 OK, 3 BUSY, 4 DONE.  BUSY reason: 1 busy, 2 window, 3 no shared lane,
+                   kind: 1 ASK, 2 OK, 3 BUSY, 4 DONE, 5 INVITE (holder -> a neighbour it queued as busy:
+                   "ask me now"; it then ASKs as normal).  BUSY reason: 1 busy, 2 window, 3 no shared lane,
                    4 doesn't have it, 5 autolane off, 6 lane nearby.  DONE reason: 0 finished, 7 unfinished.
                    Honoured only at 0 hops; a node overhearing another pair's ASK/OK holds off its own lanes
                    until that pair's DONE (or a timeout). See docs/ota_user_guide.md "spread updates automatically".

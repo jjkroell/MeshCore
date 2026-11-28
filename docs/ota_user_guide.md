@@ -250,6 +250,8 @@ How it behaves:
   away, it waits until one of its neighbours has it.
 - **One at a time.** A repeater serves one neighbour at a time. Every repeater that overhears another pair
   arranging a lane holds off until that pair says it's done, so only one lane runs per neighbourhood.
+  A repeater that had to turn neighbours away remembers up to four of them and, as soon as its lane ends,
+  invites the next one in line, so they're served back to back. `ota autolane` shows `q:N` for the line.
 - **Only your lanes.** A repeater only ever moves to a lane on **its own** list. Give all your repeaters the
   same list. If two lists share no lane, they fall back to the normal slow download.
 - **The time window.** Outside the window no automatic lanes start (a lane already running finishes). The

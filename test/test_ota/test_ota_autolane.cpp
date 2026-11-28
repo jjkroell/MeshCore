@@ -93,6 +93,7 @@ struct LNode {
   int role = 0; uint32_t on_at = 0, last_rx = 0; bool heard = false, bye = false;
   bool was_complete = false; uint32_t announce_at = 0;
   std::vector<uint32_t> lanes_used;
+  std::vector<std::pair<uint32_t, uint32_t>> spans;   // [on lane, back home] times
 };
 
 struct QMsg { int from, to; std::vector<uint8_t> b; uint32_t ch; bool direct; };
@@ -101,11 +102,12 @@ std::vector<std::vector<int>> ADJ;
 std::vector<std::vector<uint8_t>> HOPS;    // hop count a message from i is received with at j (default 0)
 std::vector<QMsg> Q; size_t QH = 0;
 uint32_t CLK = 0, WALL = WALL0;
-int home_data = 0, lane_data = 0, max_on_lane = 0;
+int home_data = 0, lane_data = 0, max_on_lane = 0, invites = 0;
 std::function<bool(const QMsg&)> DROP;
 
 void enqueue(LNode* s, const uint8_t* msg, uint16_t len, bool direct) {
   if (len && msg[0] == OTA_DATA) { if (s->ch) lane_data++; else home_data++; }
+  if (len > 1 && msg[0] == OTA_LANE && msg[1] == LANE_INVITE) invites++;
   for (int nb : ADJ[s->idx]) Q.push_back({s->idx, nb, std::vector<uint8_t>(msg, msg + len), s->ch, direct});
 }
 void send_fn(void* ctx, const uint8_t* msg, uint16_t len, bool) { enqueue((LNode*)ctx, msg, len, false); }
@@ -123,6 +125,7 @@ void lane_step(LNode& n) {
     n.role = n.pend_role; n.pend_role = 0;
     n.ch = n.pend.f_khz; n.on_at = CLK; n.last_rx = CLK; n.heard = false;
     n.lanes_used.push_back(n.ch);
+    n.spans.push_back({CLK, 0});
     if (n.role == OtaManager::LANE_ROLE_FETCH) { n.m.set_direct(true); n.m.set_clock(CLK); n.m.fetchNow(n.pmid, n.ptarget); }
   }
   if (n.role) {
@@ -138,6 +141,7 @@ void lane_step(LNode& n) {
     }
     if (end) {
       int r = n.role; n.role = 0; n.ch = 0; n.bye = false;
+      if (!n.spans.empty()) n.spans.back().second = CLK;
       n.m.set_direct(false); n.m.set_clock(CLK);
       n.m.on_lane_end((uint8_t)r, n.m.fetchState() == OtaManager::COMPLETE);
     }
@@ -167,7 +171,7 @@ LNode* add_node(bool fetcher, bool autolane = true, std::vector<LaneSpec> lanes 
 void reset(std::vector<std::vector<int>> adj) {
   N.clear(); ADJ = adj; Q.clear(); QH = 0; CLK = 0; WALL = WALL0;
   HOPS.assign(adj.size(), std::vector<uint8_t>(adj.size(), 0));
-  home_data = lane_data = max_on_lane = 0; DROP = nullptr;
+  home_data = lane_data = max_on_lane = invites = 0; DROP = nullptr;
 }
 
 // Run until `done` or `max_ms` of simulated time. Deliver queued messages instantly; when the air is quiet,
@@ -366,4 +370,26 @@ TEST(OtaAutolane, InterruptedLaneResumesOnTheNextOne) {
   EXPECT_EQ(home_data, 0) << "the fetch crawled on over the home channel";
   EXPECT_LT(had_at_fade, b->m.blocksTotal());
   EXPECT_EQ(b->m.lanesFetched(), 1);
+}
+
+// A star: B, C and D can each hear only A, so they can't hold each other off and all ask A at once. A serves
+// one and queues the other two; each time a lane ends A invites the next, so there is no long gap between
+// lanes (without the queue, the losers sit out a 1-4 minute random back-off).
+TEST(OtaAutolane, QueueInvitesTheNextNeighbour) {
+  reset({{1, 2, 3}, {0}, {0}, {0}});
+  LNode* a = add_node(false);
+  LNode* b = add_node(true); LNode* c = add_node(true); LNode* d = add_node(true);
+  ASSERT_TRUE(a->m.serve(SIM_MOTA_2K, SIM_MOTA_2K_LEN));
+  a->m.announce();
+  run(3600000, [&] { return has_update(b) && has_update(c) && has_update(d) && !a->role && !b->role && !c->role && !d->role; });
+  EXPECT_TRUE(has_update(b)); EXPECT_TRUE(has_update(c)); EXPECT_TRUE(has_update(d));
+  EXPECT_EQ(a->m.lanesServed(), 3);
+  EXPECT_EQ(max_on_lane, 2);
+  EXPECT_GE(invites, 2);
+  EXPECT_EQ(a->m.laneQueueLen(), 0);
+  ASSERT_EQ(a->spans.size(), 3u);
+  for (size_t i = 1; i < a->spans.size(); i++) {
+    uint32_t gap = a->spans[i].first - a->spans[i - 1].second;
+    EXPECT_LT(gap, 10000u) << "gap of " << gap / 1000 << " s between lane " << i << " and " << i + 1;
+  }
 }

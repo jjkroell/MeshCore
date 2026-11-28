@@ -129,8 +129,9 @@ struct ProofMsg { uint8_t manifest_id[4]; uint16_t block_idx; uint8_t n_proof; c
 //   OK   holder  -> fetcher: agreed; both retune ~2 s later (the holder's own copy of the same lane)
 //   BUSY holder  -> fetcher: not now / not possible, see reason
 //   DONE either  -> anyone : "my lane with <to> is over, I'm back" (neighbours drop their hold)
+//   INVITE holder -> a neighbour it turned away as busy: "your turn, ask me now" (it then ASKs as usual)
 // Anyone who overhears an ASK/OK for another pair holds off its own lanes (one lane per neighbourhood).
-enum : uint8_t { LANE_ASK = 1, LANE_OK = 2, LANE_BUSY = 3, LANE_DONE = 4 };
+enum : uint8_t { LANE_ASK = 1, LANE_OK = 2, LANE_BUSY = 3, LANE_DONE = 4, LANE_INVITE = 5 };
 enum : uint8_t { LANE_R_NONE = 0, LANE_R_BUSY = 1, LANE_R_WINDOW = 2, LANE_R_NOLANE = 3, LANE_R_NOTHAVE = 4,
                  LANE_R_OFF = 5, LANE_R_NEARBY = 6, LANE_R_UNFINISHED = 7 };
 struct LaneMsg {

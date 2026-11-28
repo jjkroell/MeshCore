@@ -123,6 +123,15 @@ typedef bool (*ServeReadFn)(void* ctx, uint32_t off, uint8_t* buf, uint32_t len)
 #ifndef OTA_AL_HOLD_MAX_MINS
 #define OTA_AL_HOLD_MAX_MINS 15        // overheard an OK: hold off until their DONE, or this many minutes
 #endif
+#ifndef OTA_AL_QUEUE
+#define OTA_AL_QUEUE 4                 // neighbours a holder remembers turning away as busy (invited in order)
+#endif
+#ifndef OTA_AL_QUEUE_TTL_MS
+#define OTA_AL_QUEUE_TTL_MS 1800000UL  // forget a waiting neighbour after 30 min
+#endif
+#ifndef OTA_AL_INVITE_MS
+#define OTA_AL_INVITE_MS 20000UL       // invited neighbour didn't ASK within this -> invite the next one
+#endif
 #ifndef OTA_FRAG_DATA
 #define OTA_FRAG_DATA 160           // data bytes per DATA fragment (<= MAX_PACKET_PAYLOAD - 9-byte header)
 #endif
@@ -346,6 +355,7 @@ public:
   uint32_t lastLaneServedMs() const { return _al_served_ms; }   // last time this node served on an auto lane
   uint16_t lanesServed() const { return _al_n_served; }
   uint16_t lanesFetched() const { return _al_n_fetched; }
+  uint8_t laneQueueLen() const { return _q_n; }     // neighbours waiting for their turn here
 
   // Feed one received OTA message. `via_direct` = it arrived as a direct frame (fast lane), not a packet.
   void on_message(const uint8_t* msg, uint16_t len, bool via_direct = false);
@@ -411,6 +421,8 @@ private:
   void alReset() { _al_state = AL_IDLE; _al_tries = 0; _al_rounds = 0; _al_spec = 0; }
   void sendLane(uint8_t kind, const uint8_t* to, const uint8_t* mid, const LaneSpec& l, uint8_t reason);
   bool sourceDirect(const uint8_t* seeder) const;   // heard this source's own beacon/catalog at 0 hops
+  void queueAdd(const LaneMsg& ask);                // remember a neighbour we turned away as busy
+  void inviteNext();                                // invite the first waiting neighbour (if we can serve now)
   void handleQuery(const uint8_t* m, uint16_t n);   // serve: reply OTA_HAVE catalog
   void handleHave(const uint8_t* m, uint16_t n);    // peer: catalog rows (+ startFetch if a row matches)
   void handleGetManifest(const uint8_t* m, uint16_t n);
@@ -572,6 +584,12 @@ private:
   uint16_t   _al_n_served = 0, _al_n_fetched = 0;
   uint8_t    _nolane_mid[4] = {0}, _nolane_peer[4] = {0};   // this neighbour can't do lanes: fetch normally
   bool       _nolane_set = false;
+  struct QEntry { uint8_t peer[4]; uint8_t mid[4]; LaneSpec lane; uint32_t at; };
+  QEntry     _q[OTA_AL_QUEUE];                   // serve side: neighbours waiting for their turn (FIFO)
+  uint8_t    _q_n = 0;
+  bool       _inv_pending = false;               // invited _inv_peer, waiting for its ASK
+  uint8_t    _inv_peer[4] = {0};
+  uint32_t   _inv_at = 0;
   uint32_t   _hold_until = 0;                    // overheard another pair's lane: no lanes of ours until then
   uint8_t    _hold_a[4] = {0}, _hold_b[4] = {0};
 };

@@ -566,6 +566,8 @@ void OtaManager::alFallback() {
 }
 
 void OtaManager::alTick() {
+  // serve side: the invited neighbour never asked (gone, or got it elsewhere) -> next in line
+  if (_inv_pending && (int32_t)(_now_ms - _inv_at) >= (int32_t)OTA_AL_INVITE_MS) { _inv_pending = false; inviteNext(); }
   if (_al_state == AL_ASKING && (int32_t)(_now_ms - _al_next) >= 0) {
     if (_al_tries < OTA_AL_ASKS_PER_ROUND) { alTry(); return; }
     // No answer at all. It may be on someone else's lane right now (deaf to the home channel), so back off;
@@ -594,10 +596,13 @@ void OtaManager::handleLane(const uint8_t* m, uint16_t n) {
     } else if (lm.kind == LANE_DONE) {
       bool held_pair = alHeld() && (memcmp(lm.from, _hold_a, 4) == 0 || memcmp(lm.from, _hold_b, 4) == 0);
       if (held_pair) _hold_until = 0;
-      // we were waiting for exactly this lane to finish: try again shortly instead of sitting out the back-off
+      // we were waiting for exactly this lane to finish: try again soon instead of sitting out the back-off,
+      // but leave the holder ~15 s to INVITE whoever is first in its queue (the invite makes them ask now)
       if (_al_state == AL_WAIT && (_al_reason == LANE_R_NEARBY || _al_reason == LANE_R_BUSY)
-          && (held_pair || memcmp(lm.from, _al_peer, 4) == 0))
-        _al_next = _now_ms + 2000 + rngNext() % 8000;
+          && (held_pair || memcmp(lm.from, _al_peer, 4) == 0)) {
+        uint32_t soon = _now_ms + 15000 + rngNext() % 10000;
+        if ((int32_t)(_al_next - soon) > 0) _al_next = soon;
+      }
     }
     return;
   }
@@ -607,6 +612,9 @@ void OtaManager::handleLane(const uint8_t* m, uint16_t n) {
       sendLane(LANE_OK, lm.from, lm.mid, _al_serve_lane, LANE_R_NONE);   // our OK was lost: repeat it
       return;
     }
+    if (_inv_pending && memcmp(lm.from, _inv_peer, 4) == 0) _inv_pending = false;   // the invitee came
+    for (uint8_t i = 0; i < _q_n; i++)                                                // it's asking now: dequeue
+      if (memcmp(_q[i].peer, lm.from, 4) == 0) { for (uint8_t k = i + 1; k < _q_n; k++) _q[k - 1] = _q[k]; _q_n--; break; }
     uint8_t reason = LANE_R_NONE;
     const LaneSpec* mine = nullptr;
     if (!autolaneActive()) reason = LANE_R_OFF;
@@ -619,7 +627,11 @@ void OtaManager::handleLane(const uint8_t* m, uint16_t n) {
       if (!mine) reason = LANE_R_NOLANE;          // only ever retune to a lane OUR owner approved
     }
     if (!reason && !_lane_start(_ctx, LANE_ROLE_SERVE, *mine, lm.mid, 0)) reason = LANE_R_BUSY;
-    if (reason) { sendLane(LANE_BUSY, lm.from, lm.mid, lm.lane, reason); return; }
+    if (reason) {
+      if (reason == LANE_R_BUSY) queueAdd(lm);   // remember it: invited when we're free
+      sendLane(LANE_BUSY, lm.from, lm.mid, lm.lane, reason);
+      return;
+    }
     _al_serving = true; _al_serve_lane = *mine;
     memcpy(_al_serve_peer, lm.from, 4); memcpy(_al_serve_mid, lm.mid, 4);
     _al_served_ms = _now_ms; _al_n_served++;
@@ -627,6 +639,14 @@ void OtaManager::handleLane(const uint8_t* m, uint16_t n) {
     return;
   }
 
+  if (lm.kind == LANE_INVITE) {   // our turn at a holder that turned us away as busy
+    if (_al_state == AL_WAIT && memcmp(lm.mid, _al_mid, 4) == 0 && !_al_serving) {
+      memcpy(_al_peer, lm.from, 4);          // (it's the holder we asked; adopt it in case we'd moved on)
+      _al_tries = 0;
+      alTry();                               // ASK now (window/hold checks still apply)
+    }
+    return;
+  }
   if (lm.kind == LANE_DONE) {   // addressed to us: on the lane, our fetcher saying goodbye
     if (_al_serving && memcmp(lm.from, _al_serve_peer, 4) == 0 && memcmp(lm.mid, _al_serve_mid, 4) == 0)
       _al_peer_left = true;
@@ -654,6 +674,27 @@ void OtaManager::handleLane(const uint8_t* m, uint16_t n) {
   }
 }
 
+void OtaManager::queueAdd(const LaneMsg& ask) {
+  for (uint8_t i = 0; i < _q_n; i++)
+    if (memcmp(_q[i].peer, ask.from, 4) == 0) { memcpy(_q[i].mid, ask.mid, 4); _q[i].lane = ask.lane; return; }  // keep its place
+  if (_q_n >= OTA_AL_QUEUE) return;                  // full: it falls back to its own back-off
+  QEntry& e = _q[_q_n++];
+  memcpy(e.peer, ask.from, 4); memcpy(e.mid, ask.mid, 4); e.lane = ask.lane; e.at = _now_ms;
+}
+
+void OtaManager::inviteNext() {
+  while (_q_n) {
+    QEntry e = _q[0];
+    for (uint8_t k = 1; k < _q_n; k++) _q[k - 1] = _q[k];
+    _q_n--;
+    if ((uint32_t)(_now_ms - e.at) > OTA_AL_QUEUE_TTL_MS) continue;   // stale
+    if (!autolaneActive() || _al_serving || !laneWindowOpen() || serveEntryIndex(e.mid) < 0) { _q_n = 0; return; }
+    sendLane(LANE_INVITE, e.peer, e.mid, e.lane, LANE_R_NONE);
+    memcpy(_inv_peer, e.peer, 4); _inv_at = _now_ms; _inv_pending = true;
+    return;
+  }
+}
+
 void OtaManager::lane_bye() {
   if (_al_state != AL_LANE) return;
   sendLane(LANE_DONE, _al_peer, _al_mid, _lanes[_al_spec], _fstate == COMPLETE ? LANE_R_NONE : LANE_R_UNFINISHED);
@@ -665,6 +706,7 @@ void OtaManager::on_lane_end(uint8_t role, bool fetch_complete) {
     if (!_al_serving) return;
     _al_serving = false; _al_peer_left = false; _al_served_ms = _now_ms;
     sendLane(LANE_DONE, _al_serve_peer, _al_serve_mid, _al_serve_lane, LANE_R_NONE);
+    inviteNext();                                    // next neighbour in line, straight away
     return;
   }
   if (_al_state != AL_LANE) return;

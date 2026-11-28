@@ -51,7 +51,7 @@ bool decode_lane(const uint8_t* buf, uint16_t len, LaneMsg& m) {
   const uint8_t* d = r.raw(4); if (d) memcpy(m.mid, d, 4);
   const uint8_t* l = r.raw(OTA_LANE_PACKED); if (l) m.lane = lane_unpack(l);
   m.reason = r.u8();
-  return r.ok && m.kind >= LANE_ASK && m.kind <= LANE_DONE;
+  return r.ok && m.kind >= LANE_ASK && m.kind <= LANE_INVITE;
 }
 
 uint16_t encode_query(uint8_t* buf, uint16_t cap, const QueryMsg& m) {
