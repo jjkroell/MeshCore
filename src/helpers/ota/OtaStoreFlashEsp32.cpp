@@ -237,6 +237,20 @@ bool OtaStoreFlashEsp32::reopen() {
   return false;
 }
 
+// Erase every sector of the spare slot that starts with MOTA_MAGIC (same scan range as reopen), so a cancelled
+// update can't be re-adopted. The slot is the INACTIVE partition: never the running app.
+void OtaStoreFlashEsp32::discard() {
+  clear();
+  if (!acquire() || _psize < SEC) return;
+  uint8_t hb[4];
+  uint32_t scanned = 0;
+  for (uint32_t o = align_down(_psize - SEC, SEC); ; o -= SEC) {
+    if (esp_partition_read(_part, o, hb, 4) == ESP_OK && memcmp(hb, MOTA_MAGIC, 4) == 0)
+      esp_partition_erase_range(_part, o, SEC);
+    if (o == 0 || ++scanned >= 128) break;
+  }
+}
+
 } // namespace ota
 } // namespace mesh
 

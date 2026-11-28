@@ -49,6 +49,11 @@ public:
   // OtaManager then reads + parses the stored manifest to recompute geometry and resume the fetch.
   virtual bool reopen() { return false; }
 
+  // Forget the staged container AND destroy any persisted copy, so reopen() can never re-adopt it (`ota
+  // cancel`). clear() alone only resets RAM state: a later pull of the same id would silently "complete" from
+  // the stale copy without a transfer. Default: RAM-only stores have nothing persisted.
+  virtual void discard() { clear(); }
+
   // Optional: declare the container's logical layout once the manifest is parsed, BEFORE begin(), so a
   // store backed by a single spare A/B partition (ESP32) can choose placement and reject an unfittable
   // fetch up front. A FULL image's payload IS the final firmware (no decode), so it can stream straight
@@ -87,6 +92,7 @@ public:
   uint32_t capacity() const override { return CAP; }
   uint32_t staged_size() const override { return _total; }
   void clear() override { _total = 0; }
+  void discard() override { memset(_buf, 0, sizeof(_buf)); _total = 0; }
   // RAM doesn't survive a real reboot, but the buffer persists within a process — enough to exercise the
   // manager's resume path in native tests. Recover `total` from the stored header so read() bounds work.
   bool reopen() override {

@@ -153,6 +153,25 @@ bool OtaStoreFlashNrf52::reopen() {
   return false;
 }
 
+// Blank the MOTA_MAGIC of every page in the staging area (between our running image and the filesystem) that
+// starts a container, so reopen() finds nothing. Only the 4 magic bytes are rewritten (the driver erases +
+// reprograms that one page), and only pages that carry the magic — the running app below app_end is never
+// touched.
+void OtaStoreFlashNrf52::discard() {
+  clear();
+  uint32_t app_end = MOTA_NRF52_APP_BASE;
+  SelfFwInfo fi;
+  if (ota_self_firmware(fi) && fi.valid) app_end = MOTA_NRF52_APP_BASE + fi.image_len;
+  app_end = (app_end + PG - 1) / PG * PG;                    // never the page holding our own image's tail
+  static const uint8_t zero[4] = {0, 0, 0, 0};
+  for (uint32_t start = align_down(MOTA_NRF52_FS_START - PG, PG); start >= app_end; start -= PG) {
+    if (memcmp((const uint8_t*)(uintptr_t)start, MOTA_MAGIC, 4) != 0) continue;
+    flash_nrf5x_write(start, zero, 4);
+    flash_nrf5x_flush();
+    OTA_DBG("OTA flash: discarded staged container at %08x\n", (unsigned)start);
+  }
+}
+
 } // namespace ota
 } // namespace mesh
 

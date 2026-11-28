@@ -94,7 +94,8 @@ public:
   bool set_meta_size(uint32_t meta_bytes) override { return meta_bytes < OTA_ESP32_META_CAP; }
   void finalize() override;
   void checkpoint() override;   // persist meta(leaves) + open payload sector so a reboot can resume
-  bool reopen() override;       // re-attach to a container already staged in the slot (scan + rebuild geometry)
+  bool reopen() override;
+  void discard() override;     // clear + erase every staged container header in the spare slot       // re-attach to a container already staged in the slot (scan + rebuild geometry)
 
   // No contiguous RAM/mmap view: the staged container lives in the slot (split for FULL). The ESP32
   // apply path reads what it needs via read()/esp_partition_read instead of a data() pointer, so this

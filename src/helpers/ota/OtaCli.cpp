@@ -10,6 +10,7 @@
 #include "Utils.h"
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>   // strncasecmp
 #include <stdlib.h>
 #include <Arduino.h>   // millis() for session-age display (device-only command surface)
 
@@ -269,10 +270,10 @@ bool handle_ota_command(const char* command, char* reply, mesh::MainBoard& board
     // or (flash) a fast-lane radio spec F,BW,SF,CR[,MIN]: retune, fetch on the lane, come home when done.
     bool validate = false;
     const char* third = dst; while (*third && *third != ' ') third++; while (*third == ' ') third++;
-    if (strncmp(third, "validate", 8) == 0) validate = true;
+    if (strncasecmp(third, "validate", 8) == 0) validate = true;
     bool use_lane = false; float lf = 0, lbw = 0; uint8_t lsf = 0, lcr = 0; uint16_t lmin = 0;
     if (*third && !validate) {
-      if (strncmp(dst, "flash", 5) != 0) { strcpy(reply, "ERR radio settings only with `flash`"); return true; }
+      if (strncasecmp(dst, "flash", 5) != 0) { strcpy(reply, "ERR radio settings only with `flash`"); return true; }
       if (!OtaContext::parse_lane_spec(third, lf, lbw, lsf, lcr, lmin)) {
         strcpy(reply, "ERR radio: F,BW,SF,CR[,MIN]  e.g. 915.5,500,7,5,20  (BW 7-500, SF 5-12, CR 5-8, MIN 1-120)");
         return true;
@@ -284,7 +285,7 @@ bool handle_ota_command(const char* command, char* reply, mesh::MainBoard& board
 #if defined(NRF52_PLATFORM)
     // Check the bootloader BEFORE fetching: without the OTA-apply marker the install is refused anyway, after
     // the whole transfer has crossed the mesh.
-    if (strncmp(dst, "flash", 5) == 0 && !c.bootloaderCaps().present) {
+    if (strncasecmp(dst, "flash", 5) == 0 && !c.bootloaderCaps().present) {
       strcpy(reply, "ERR this bootloader can't install OTA updates — update the bootloader first (no download started)");
       return true;
     }
@@ -293,11 +294,14 @@ bool handle_ota_command(const char* command, char* reply, mesh::MainBoard& board
     if (sel) { seltgt = sel->target_id; memcpy(selmid, sel->mid, 4); }   // sel may move on reset
     else     { seltgt = c.manager.target(); memcpy(selmid, idmid, 4); }
     OtaStore* store; const char* dname;
-    if (strncmp(dst, "flash", 5) == 0) {
+    if (strncasecmp(dst, "flash", 5) == 0) {
       store = &c.fetch_store; c.fetch_store.clear(); dname = "flash"; validate = false;   // seed lives in the folder
-    } else if (strncmp(dst, "folder", 6) == 0) {
+    } else if (strncasecmp(dst, "folder", 6) == 0) {
       if (!c.folder_dest) { strcpy(reply, "ERR no folder connected (run motatool serve --tcp/--serial)"); return true; }
       c.folder_dest->set_mid(selmid); store = c.folder_dest; dname = validate ? "folder+validate" : "folder";
+    } else if (dst[0] >= '0' && dst[0] <= '9' && strchr(dst, ',')) {   // `ota pull <id> 915.5,500,5,5,20`
+      snprintf(reply, 160, "ERR add `flash` before the radio settings: ota pull %s flash %.40s", selstr, dst);
+      return true;
     } else { strcpy(reply, "ERR destination must be `flash` or `folder`"); return true; }
     c.manager.reset_session();
     c.manager.set_fetch_store(store);                        // stage this pull to the chosen destination
@@ -436,8 +440,8 @@ bool handle_ota_command(const char* command, char* reply, mesh::MainBoard& board
     if (fs != OtaManager::IDLE) mesh::Utils::toHex(midhx, c.manager.fetchManifestId(), 4);
     c.manager.reset_session(); c.manager.want(0); c.manager.want_mid(nullptr);
     c.manager.set_fetch_store(&c.fetch_store);   // revert to the default flash store (a folder pull switched it)
-    c.fetch_store.clear(); c.serving = false; c.serve_expected = 0; c.session_started_ms = 0;
-    snprintf(reply, 160, "OK dropped session (was %c mid=%s); slot free for a new pull", fstate_char(fs), midhx);
+    c.fetch_store.discard(); c.serving = false; c.serve_expected = 0; c.session_started_ms = 0;   // erase the stored copy too
+    snprintf(reply, 160, "OK dropped session (was %c mid=%s); stored copy erased, slot free for a new pull", fstate_char(fs), midhx);
 
   // ---- broadcast our tiny beacon so peers discover us. If not already serving, set up flash-backed
   //      self-serve first (so we're a real, fetchable source of our own running firmware). ----
@@ -464,6 +468,9 @@ bool handle_ota_command(const char* command, char* reply, mesh::MainBoard& board
     // yes" round-trip — unreliable over LoRa): refuse unless the fetch is COMPLETE, then the apply path
     // validates in order (payload hash -> built-for-this-firmware -> signature/trust) and returns the
     // FIRST failing gate, so the operator knows exactly why it refused; it proceeds only if all pass.
+    // After a reboot a finished download is still in flash but not loaded (Mesh.cpp doesn't adopt a complete
+    // container at boot): pick it up here. Safe — apply_fetched still checks payload, base and signature.
+    if (c.manager.fetchState() == OtaManager::IDLE) c.manager.resumeStaged(nullptr);
     if (c.manager.fetchState() != OtaManager::COMPLETE || c.fetch_store.staged_size() == 0) {
       sprintf(reply, "ERR no complete update fetched (fetch=%c %u/%u)",
               fstate_char(c.manager.fetchState()), (unsigned)c.manager.blocksHave(),
