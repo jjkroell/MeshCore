@@ -305,19 +305,23 @@ static inline uint16_t frag_full_mask(uint32_t nf) {
 }
 
 // Emit one block's data as self-describing DATA fragments (frag_off); only the fragments whose bit is set
-// in `want_mask` are sent (bit k = the slice at k*OTA_FRAG_DATA). The proof is fetched separately.
+// in `want_mask` are sent (bit k = the slice at k*frag). The proof is fetched separately. `direct` sends
+// them as direct frames sliced by ota_frag_len(bs, true) (fast lane); otherwise mesh packets of 160 B.
 void OtaManager::emitBlockData(const uint8_t* mid, uint32_t idx, const uint8_t* data, uint32_t blen,
-                               uint16_t want_mask) {
+                               uint32_t bs, uint16_t want_mask, bool direct) {
+  const uint32_t frag = ota_frag_len(bs, direct);
   uint32_t k = 0;
-  for (uint32_t fo = 0; fo < blen; fo += OTA_FRAG_DATA, k++) {
+  for (uint32_t fo = 0; fo < blen && k < 16; fo += frag, k++) {
     if (!(want_mask & (1u << k))) continue;         // fetcher didn't ask for this fragment
-    uint32_t fl = (fo + OTA_FRAG_DATA <= blen) ? OTA_FRAG_DATA : (blen - fo);
+    uint32_t fl = (fo + frag <= blen) ? frag : (blen - fo);
     DataMsg dm;
     memcpy(dm.manifest_id, mid, 4);
     dm.block_idx = (uint16_t)idx; dm.frag_off = (uint16_t)fo;
     dm.data = data + fo; dm.data_len = (uint16_t)fl;
-    uint8_t b[MAX_PACKET_PAYLOAD];
-    emit(b, encode_data(b, sizeof(b), dm), false);
+    uint8_t b[OTA_DIRECT_MSG_MAX];
+    uint16_t n = encode_data(b, direct ? sizeof(b) : MAX_PACKET_PAYLOAD, dm);
+    if (direct) { if (n) _send_direct(_ctx, b, n, false); }
+    else        emit(b, n, false);
   }
 }
 
@@ -340,17 +344,20 @@ void OtaManager::handleReq(const uint8_t* m, uint16_t n) {
   ReqMsg rq;
   if (!decode_req(m, n, rq)) return;
   uint32_t idx = rq.block_idx;
+  // Direct frames only when the fetcher asked (it's on a fast lane) AND we can send them; otherwise normal
+  // 160-byte mesh fragments, which the fetcher detects and falls back to.
+  const bool direct = (rq.flags & OTA_REQF_DIRECT) && _send_direct != nullptr;
   ServeView* v = resolve(rq.manifest_id);
   if (v) {                                          // serve a fully-held mota (own fw / folder / completed fetch)
     if (idx >= v->m.block_count || recentlyServed(idx)) return;   // another holder just broadcast it — don't dup
     uint32_t bs = v->m.block_size();
+    if (bs == 0 || bs > OTA_MAX_BLOCK) return;
     uint32_t off = idx * bs;
     uint32_t blen = (off + bs <= v->m.payload_size) ? bs : (v->m.payload_size - off);
-    uint8_t blk[OTA_MAX_BLOCK];
     const uint8_t* data;
-    if (v->read) { if (!v->read(v->read_ctx, off, blk, blen)) return; data = blk; }
+    if (v->read) { if (!v->read(v->read_ctx, off, _blk, blen)) return; data = _blk; }
     else         { data = v->m.payload + off; }
-    emitBlockData(v->m.merkle_root, idx, data, blen, rq.want_mask);
+    emitBlockData(v->m.merkle_root, idx, data, blen, bs, rq.want_mask, direct);
     return;
   }
   // Partial re-serve (swarm DURING the transfer): we're fetching this mid and already hold this block — serve
@@ -358,10 +365,9 @@ void OtaManager::handleReq(const uint8_t* m, uint16_t n) {
   // from us, not only the origin. Reactive + lowest-priority, so real traffic is never impacted.
   if (_fetch && _fstate == FETCHING && memcmp(rq.manifest_id, _fid, 4) == 0) {
     if (idx >= _fbc || !blockPresent(idx) || recentlyServed(idx)) return;
-    uint8_t blk[OTA_MAX_BLOCK];
     uint32_t blen = blockLen(idx);
-    if (!_fetch->read(_fpoff + idx * _fbs, blk, blen)) return;
-    emitBlockData(_fid, idx, blk, blen, rq.want_mask);
+    if (!_fetch->read(_fpoff + idx * _fbs, _blk, blen)) return;
+    emitBlockData(_fid, idx, _blk, blen, _fbs, rq.want_mask, direct);
   }
 }
 
@@ -643,7 +649,7 @@ void OtaManager::handleLeaves(const uint8_t* m, uint16_t n) {
 // payload) hash to the authenticated target leaf is marked present; the rest stay missing and are pulled over
 // LoRa. When all blocks are diffed, continue as a normal FETCHING of the holes (or finalize if none differ).
 void OtaManager::diffStep() {
-  uint8_t blk[OTA_MAX_BLOCK];
+  uint8_t* blk = _blk;
   for (uint32_t k = 0; k < OTA_DIFF_BATCH && _diff_idx < _fbc; k++, _diff_idx++) {
     uint32_t blen = blockLen(_diff_idx);
     if (!_fetch->read(_fpoff + _diff_idx * _fbs, blk, blen)) continue;      // read fail -> leave missing
@@ -724,21 +730,29 @@ bool OtaManager::blockPresent(uint32_t i) const {
   return !(leaf[0]==0xFF && leaf[1]==0xFF && leaf[2]==0xFF && leaf[3]==0xFF);
 }
 
-void OtaManager::handleData(const uint8_t* m, uint16_t n) {
+void OtaManager::handleData(const uint8_t* m, uint16_t n, bool via_direct) {
   DataMsg dm;
   if (!decode_data(m, n, dm) || !_fetch) return;
   if (_fstate != FETCHING || memcmp(dm.manifest_id, _fid, 4) != 0) return;
   if (dm.block_idx >= _fbc) return;
   if (blockPresent(dm.block_idx)) return;                   // already stored + verified
+  // Slices only make sense in the scheme we're reassembling with. A mesh-packet fragment while we asked for
+  // direct frames means the server can't send them (old firmware, or no direct sender): fall back to mesh
+  // slicing for the rest of this fetch, and take this fragment. A direct frame we didn't ask for is ignored.
+  if (via_direct && !_direct) return;
+  if (!via_direct && _direct) { _direct = false; _direct_fell_back = true; clearReassembly(); }
+  const uint32_t frag = fetchFragLen();
   uint32_t blen = blockLen(dm.block_idx);
-  if (dm.frag_off % OTA_FRAG_DATA != 0) return;             // canonical FRAG_DATA-aligned slices only
+  if (dm.frag_off % frag != 0) return;                      // canonical slice boundaries only
   if ((uint32_t)dm.frag_off + dm.data_len > blen) return;   // slice out of the block
+  // exact slice length (last slice of the block may be short): rejects a slice cut with another size
+  if (dm.data_len != ((dm.frag_off + frag <= blen) ? frag : (blen - dm.frag_off))) return;
   if (dm.block_idx != _reasm_block) {                       // (re)start reassembly for this block
     _reasm_block = dm.block_idx; _reasm_mask = 0; _awaiting_proof = false;
-    uint32_t nf = (blen + OTA_FRAG_DATA - 1) / OTA_FRAG_DATA;
+    uint32_t nf = (blen + frag - 1) / frag;
     _reasm_need = (nf >= 16) ? 0xFFFF : (uint16_t)((1u << nf) - 1);
   }
-  uint32_t kf = dm.frag_off / OTA_FRAG_DATA;
+  uint32_t kf = dm.frag_off / frag;
   if (kf >= 16) return;
   memcpy(_reasm_buf + dm.frag_off, dm.data, dm.data_len);
   _reasm_mask |= (uint16_t)(1u << kf);
@@ -807,13 +821,15 @@ void OtaManager::requestMissing() {
   // Ask only for fragments we still lack: the holes of the in-flight partial block (_reasm_need & ~mask),
   // or all fragments of a fresh block. A lost fragment then costs one fragment to re-fetch, not the whole
   // block — and the re-REQ can't collide with a multi-fragment burst (half-duplex) as before.
-  uint32_t nf = (blockLen(start) + OTA_FRAG_DATA - 1) / OTA_FRAG_DATA;
+  const uint32_t frag = fetchFragLen();
+  uint32_t nf = (blockLen(start) + frag - 1) / frag;
   uint16_t need = frag_full_mask(nf);
   uint16_t have = (start == _reasm_block) ? _reasm_mask : 0;
   uint16_t want = (uint16_t)(need & ~have);
   if (want == 0) want = need;                       // safety: never send an empty request
   ReqMsg rq; memcpy(rq.manifest_id, _fid, 4);
   rq.block_idx = (uint16_t)start; rq.want_mask = want;
+  rq.flags = _direct ? OTA_REQF_DIRECT : 0;
   uint8_t b[16];
   OTA_DBG("OTA: REQ block=%u want=%04x (have=%u/%u mask=%04x)\n",
           (unsigned)start, (unsigned)want, (unsigned)_have, (unsigned)_fbc, (unsigned)_reasm_mask);
@@ -916,7 +932,7 @@ void OtaManager::loop() {
 
 // ---------------- dispatch ----------------
 
-void OtaManager::on_message(const uint8_t* msg, uint16_t len) {
+void OtaManager::on_message(const uint8_t* msg, uint16_t len, bool via_direct) {
   switch (ota_msg_type(msg, len)) {
     case OTA_ADV:          handleAdv(msg, len); break;
     case OTA_QUERY:        handleQuery(msg, len); break;
@@ -926,7 +942,7 @@ void OtaManager::on_message(const uint8_t* msg, uint16_t len) {
     case OTA_GET_LEAVES:   handleGetLeaves(msg, len); break;
     case OTA_LEAVES:       handleLeaves(msg, len); break;
     case OTA_REQ:          noteOverheardReq(msg, len); handleReq(msg, len); break;
-    case OTA_DATA:         handleData(msg, len); noteOverheardData(msg, len); break;
+    case OTA_DATA:         handleData(msg, len, via_direct); noteOverheardData(msg, len); break;
     case OTA_REQ_PROOF:    handleReqProof(msg, len); break;
     case OTA_PROOF:        handleProof(msg, len); break;
     default: break;

@@ -459,11 +459,17 @@ TEST(OtaProtocol, CodecRoundTrips) {
 // --- full transfer simulation between two OtaManagers (P4b) ------------------------------------
 
 namespace {
-struct SimMsg { OtaManager* dest; std::vector<uint8_t> bytes; };
+struct SimMsg { OtaManager* dest; std::vector<uint8_t> bytes; bool direct; };
 static std::vector<SimMsg> g_q;
 struct SendTo { OtaManager* dest; };
 static void sim_send(void* ctx, const uint8_t* msg, uint16_t len, bool /*flood*/) {
-  g_q.push_back({((SendTo*)ctx)->dest, std::vector<uint8_t>(msg, msg + len)});
+  g_q.push_back({((SendTo*)ctx)->dest, std::vector<uint8_t>(msg, msg + len), false});
+}
+// direct-frame sender (fast lane): same bus, but delivered with via_direct=true; records the largest frame
+static uint32_t g_direct_n = 0, g_direct_max = 0;
+static void sim_send_direct(void* ctx, const uint8_t* msg, uint16_t len, bool /*flood*/) {
+  g_direct_n++; if (len > g_direct_max) g_direct_max = len;
+  g_q.push_back({((SendTo*)ctx)->dest, std::vector<uint8_t>(msg, msg + len), true});
 }
 // Drive the bus to quiescence: deliver queued messages; when idle, advance the client's clock (monotonic
 // across calls, so a jittered query scheduled in a prior pump still comes due) and call loop() (fires the
@@ -474,7 +480,7 @@ static void pump(OtaManager& client, int guard_max = 200000) {
   while (guard++ < guard_max) {
     if (!g_q.empty()) {
       SimMsg m = std::move(g_q.front()); g_q.erase(g_q.begin());
-      m.dest->on_message(m.bytes.data(), (uint16_t)m.bytes.size());
+      m.dest->on_message(m.bytes.data(), (uint16_t)m.bytes.size(), m.direct);
       idle = 0;
     } else {
       g_clk += 5000; client.set_clock(g_clk); client.loop();
@@ -575,6 +581,115 @@ TEST(OtaTransfer, MultiFragmentBlocks) {
   ASSERT_TRUE(mota_parse(store.data(), store.staged_size(), m));
   EXPECT_TRUE(mota_check_root(m));
   EXPECT_TRUE(mota_check_image_hash_full(m));
+}
+
+// 2 KB blocks over normal mesh packets: 13 x 160-byte fragments per block (the 16-bit mask limit holds).
+TEST(OtaTransfer, TwoKBlocksMeshFragments) {
+  g_q.clear();
+  OtaManager server, client;
+  OtaStoreRam<8192> store;
+  SendTo to_client{&client}, to_server{&server};
+  server.begin(0, sim_send, &to_client);
+  client.begin(SIM_TARGET_ID, sim_send, &to_server);
+  client.set_fetch_store(&store);
+  client.set_autofetch(OtaManager::AUTOFETCH_ANY);
+  ASSERT_TRUE(server.serve(SIM_MOTA_2K, SIM_MOTA_2K_LEN));
+  server.announce();
+  pump(client);
+  EXPECT_EQ(client.fetchState(), OtaManager::COMPLETE);
+  EXPECT_EQ(client.blocksTotal(), SIM_MOTA_2K_BLOCKS);
+  ASSERT_EQ(store.staged_size(), SIM_MOTA_2K_LEN);
+  EXPECT_EQ(0, std::memcmp(store.data(), SIM_MOTA_2K, SIM_MOTA_2K_LEN));
+}
+
+// Fast lane: the fetcher asks for direct frames; the server slices each 2 KB block into 9 x 228 B frames.
+TEST(OtaTransfer, DirectFramesTwoKBlocks) {
+  g_q.clear(); g_direct_n = g_direct_max = 0;
+  OtaManager server, client;
+  OtaStoreRam<8192> store;
+  SendTo to_client{&client}, to_server{&server};
+  server.begin(0, sim_send, &to_client);
+  server.set_direct_sender(sim_send_direct);
+  client.begin(SIM_TARGET_ID, sim_send, &to_server);
+  client.set_fetch_store(&store);
+  client.set_autofetch(OtaManager::AUTOFETCH_ANY);
+  client.set_direct(true);
+  ASSERT_TRUE(server.serve(SIM_MOTA_2K, SIM_MOTA_2K_LEN));
+  server.announce();
+  pump(client);
+  EXPECT_EQ(client.fetchState(), OtaManager::COMPLETE);
+  EXPECT_FALSE(client.directFellBack());
+  ASSERT_EQ(store.staged_size(), SIM_MOTA_2K_LEN);
+  EXPECT_EQ(0, std::memcmp(store.data(), SIM_MOTA_2K, SIM_MOTA_2K_LEN));
+  // every DATA fragment went direct: ceil(payload / 228) frames, the biggest 9 + 228 = 237 B (<= 253)
+  EXPECT_GE(g_direct_n, (SIM_MOTA_2K_LEN - 400) / 228);
+  EXPECT_EQ(g_direct_max, 9u + 228u);
+  EXPECT_LE(g_direct_max, (uint32_t)OTA_DIRECT_MSG_MAX);
+}
+
+// A server that can't send direct frames answers a direct REQ with mesh fragments; the fetcher falls back
+// to 160-byte slicing and still completes byte-exact.
+TEST(OtaTransfer, DirectFallsBackToMeshFragments) {
+  g_q.clear(); g_direct_n = g_direct_max = 0;
+  OtaManager server, client;
+  OtaStoreRam<8192> store;
+  SendTo to_client{&client}, to_server{&server};
+  server.begin(0, sim_send, &to_client);            // no direct sender
+  client.begin(SIM_TARGET_ID, sim_send, &to_server);
+  client.set_fetch_store(&store);
+  client.set_autofetch(OtaManager::AUTOFETCH_ANY);
+  client.set_direct(true);
+  ASSERT_TRUE(server.serve(SIM_MOTA_2K, SIM_MOTA_2K_LEN));
+  server.announce();
+  pump(client);
+  EXPECT_EQ(client.fetchState(), OtaManager::COMPLETE);
+  EXPECT_TRUE(client.directFellBack());
+  EXPECT_FALSE(client.direct());
+  EXPECT_EQ(g_direct_n, 0u);
+  ASSERT_EQ(store.staged_size(), SIM_MOTA_2K_LEN);
+  EXPECT_EQ(0, std::memcmp(store.data(), SIM_MOTA_2K, SIM_MOTA_2K_LEN));
+}
+
+// A direct frame the fetcher didn't ask for (not on a lane) is ignored, not mixed into a 160-byte reassembly.
+TEST(OtaTransfer, UnrequestedDirectFramesIgnored) {
+  g_q.clear(); g_direct_n = g_direct_max = 0;
+  OtaManager server, client;
+  OtaStoreRam<8192> store;
+  SendTo to_client{&client}, to_server{&server};
+  server.begin(0, sim_send, &to_client);
+  server.set_direct_sender(sim_send_direct);
+  client.begin(SIM_TARGET_ID, sim_send, &to_server);
+  client.set_fetch_store(&store);
+  client.set_autofetch(OtaManager::AUTOFETCH_ANY);   // direct stays OFF
+  ASSERT_TRUE(server.serve(SIM_MOTA_2K, SIM_MOTA_2K_LEN));
+  server.announce();
+  pump(client);
+  EXPECT_EQ(client.fetchState(), OtaManager::COMPLETE);
+  EXPECT_EQ(g_direct_n, 0u);                         // the server only goes direct when asked
+  EXPECT_EQ(0, std::memcmp(store.data(), SIM_MOTA_2K, SIM_MOTA_2K_LEN));
+}
+
+TEST(OtaProtocol, ReqFlagsOptionalAndFragLen) {
+  uint8_t buf[32];
+  ReqMsg rq{{1,2,3,4}, 5, 0x01ff, 0};
+  uint16_t n = encode_req(buf, sizeof(buf), rq);
+  EXPECT_EQ(n, 9);                                   // classic REQ is byte-identical when flags == 0
+  ReqMsg out; ASSERT_TRUE(decode_req(buf, n, out)); EXPECT_EQ(out.flags, 0);
+  rq.flags = OTA_REQF_DIRECT;
+  n = encode_req(buf, sizeof(buf), rq);
+  EXPECT_EQ(n, 10);
+  ASSERT_TRUE(decode_req(buf, n, out));
+  EXPECT_EQ(out.flags, OTA_REQF_DIRECT); EXPECT_EQ(out.block_idx, 5); EXPECT_EQ(out.want_mask, 0x01ff);
+  EXPECT_EQ(ota_frag_len(2048, true), 228u);         // 9 slices
+  EXPECT_EQ(ota_frag_len(1024, true), 205u);         // 5 slices
+  EXPECT_EQ(ota_frag_len(128, true), 128u);          // 1 slice
+  EXPECT_EQ(ota_frag_len(2048, false), (uint32_t)OTA_FRAG_DATA);
+  // direct frame wrapper
+  uint8_t raw[6] = {OTA_DIRECT_HDR, 0, OTA_REQ, 9, 9, 9};
+  const uint8_t* m; uint16_t ml;
+  ASSERT_TRUE(ota_direct_unwrap(raw, 6, m, ml)); EXPECT_EQ(ml, 4); EXPECT_EQ(m[0], OTA_REQ);
+  raw[1] = 1; EXPECT_FALSE(ota_direct_unwrap(raw, 6, m, ml));
+  raw[1] = 0; raw[0] = 0x11; EXPECT_FALSE(ota_direct_unwrap(raw, 6, m, ml));
 }
 
 // Multi-mota folder serve: a node serves its OWN fw (view0) PLUS an external folder (RamMotaSource) of

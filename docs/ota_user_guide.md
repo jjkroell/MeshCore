@@ -134,21 +134,39 @@ two of them to a clear, wider channel for the transfer and have them come back o
 
 ```
 # 1. On the SEEDER (the node serving the .mota, usually on your desk over USB):
-ota lane 915.5,500,7,5,20          # freq MHz, bandwidth kHz, SF, CR, minutes (max time on the lane)
+ota lane 915.5,500,5,5,20          # freq MHz, bandwidth kHz, SF, CR, minutes (max time on the lane)
 
 # 2. On the TARGET (often remote-admin over the home channel), by the update's 8-hex id:
-ota pull 503FC5B3 flash 915.5,500,7,5,20
+ota pull 503FC5B3 flash 915.5,500,5,5,20
 ```
 
 The order is the same as `tempradio`: **frequency, bandwidth, spreading factor, coding rate**, then an
 optional time limit in minutes (default 20). Both nodes must use the same settings.
+
+**Use SF5 for a short or line-of-sight hop** — it sends about 4× faster than SF7 at the same bandwidth.
+Step up to SF7 (or narrower bandwidth) only if the two nodes struggle to hear each other on the lane.
+
+**Build the update with 2 KB blocks** for lane transfers — half as many "block done, prove it" round trips:
+
+```
+motatool build --fw new.hex --base running.hex --patch-type in-place --block-size 2048 --sign KEY --out-dir DIR
+```
+
+Nodes running firmware older than this change can't fetch a 2 KB-block file (they refuse it at the
+manifest step, before any data is sent); use the default 1 KB for those.
+
+On the lane the data also goes as **direct frames**: raw 255-byte LoRa frames carrying 228–244 bytes of
+update each, instead of 160 inside a normal mesh packet. Only the two nodes on the lane use them; every
+other MeshCore node ignores them. If the seeder runs older firmware it answers with normal packets and the
+target simply switches back to those (`ota lane` then shows "seeder sent packets").
 
 - The target replies first on the home channel, then retunes about 2 s later and starts the download there.
 - **It comes home by itself** — as soon as the download is complete or fails, if it hears nothing on the
   lane for a minute, or at the time limit, whichever is first. A reboot also always comes up on the saved
   settings, so a typo can't strand a node. (With auto-install on, it installs and reboots straight away.)
 - The seeder stays on the lane until the time limit, or 2 minutes after it last served a request.
-  `ota lane off` ends a lane early; `ota lane` shows its state.
+  `ota lane off` ends a lane early; `ota lane` shows its state, how many stall retries the transfer
+  needed (`retries:`) and how many direct frames arrived (`direct:`).
 - While on a lane OTA is **direct only** (no relaying) — repeaters on the home channel can't hear it anyway.
 - The target is **off the home mesh** (not repeating) for the length of the transfer. Pick a channel that
   is actually clear — a 500 kHz channel spans ±250 kHz around its centre frequency.

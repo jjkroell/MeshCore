@@ -32,6 +32,47 @@ void Mesh::otaSendAdapter(void* ctx, const uint8_t* msg, uint16_t len, bool /*fl
   if (p) m->sendOtaFlood(p);
 }
 
+// Direct frames (fast lane): queue one OTA message as a raw [0xF2][0x00][msg] frame. The Dispatcher sends it
+// only when no mesh packet is due (lowest priority, same airtime budget). Full queue -> drop: the fetcher's
+// fragment-level retry asks for exactly the missing slices again.
+void Mesh::otaSendDirectAdapter(void* ctx, const uint8_t* msg, uint16_t len, bool /*flood*/) {
+  Mesh* m = (Mesh*)ctx;
+  if (!msg || len == 0 || len > ota::OTA_DIRECT_MSG_MAX) return;
+  if (m->_ota_raw_n >= OTA_RAW_QUEUE) { m->_ota_raw_drops++; return; }
+  uint8_t slot = (uint8_t)((m->_ota_raw_head + m->_ota_raw_n) % OTA_RAW_QUEUE);
+  m->_ota_raw[slot][0] = ota::OTA_DIRECT_HDR;
+  m->_ota_raw[slot][1] = 0;
+  memcpy(&m->_ota_raw[slot][ota::OTA_DIRECT_HDR_LEN], msg, len);
+  m->_ota_raw_len[slot] = (uint8_t)(len + ota::OTA_DIRECT_HDR_LEN);
+  m->_ota_raw_n++;
+}
+
+int Mesh::takeRawOutbound(uint8_t* raw, int cap) {
+  if (_ota_raw_n == 0) return 0;
+  uint8_t slot = _ota_raw_head;
+  int len = _ota_raw_len[slot];
+  _ota_raw_head = (uint8_t)((_ota_raw_head + 1) % OTA_RAW_QUEUE);
+  _ota_raw_n--;
+  if (len > cap) return 0;
+  memcpy(raw, _ota_raw[slot], len);
+  return len;
+}
+
+// A received direct frame. Only accepted while this node is on a fast lane: off the lane nothing asked for
+// one. Still consumed (never parsed as a packet) — stock nodes reject the header byte anyway.
+bool Mesh::onRecvRaw(const uint8_t* raw, int len) {
+  const uint8_t* msg; uint16_t mlen;
+  if (!ota::ota_direct_unwrap(raw, len, msg, mlen)) return false;
+  ota::OtaContext& oc = ota::ota_ctx();
+  if (!oc.lane.on_air) return true;
+  oc.lane.last_rx = _ms->getMillis(); oc.lane.heard = true;
+  oc.lane.direct_rx++;
+  oc.manager.set_clock(_ms->getMillis());
+  oc.manager.on_message(msg, mlen, true);
+  oc.track_session(oc.manager.fetchState(), _ms->getMillis());
+  return true;
+}
+
 // Runtime OTA flood reach (`ota config hops`, persisted in NodePrefs): accept packets up to N hops away and
 // relay those still under N hops. 0 = direct only. Overridable per-role by subclassing.
 uint8_t Mesh::getOtaHopLimit() const { return ota::ota_ctx().manager.max_hops(); }
@@ -52,6 +93,7 @@ void Mesh::begin() {
   ota::ota_ctx().manager.set_seeder_id(self_id.pub_key);      // node id (pubkey[0:4]) for advert seeder count
   _next_ota_announce = futureMillis(OTA_ANNOUNCE_BOOT_MS);    // advertise our own fw shortly after boot
   ota::ota_ctx().lane_supported = otaCanRetune();
+  ota::ota_ctx().manager.set_direct_sender(Mesh::otaSendDirectAdapter);   // same ctx (this) as the mesh sender
 #endif
 }
 
@@ -69,6 +111,8 @@ void Mesh::otaLaneEnd(uint8_t why) {
   if (L.on_air) {
     otaRadioRestore();                                  // back to the SAVED radio settings
     oc.manager.set_max_hops(L.saved_hops);
+    oc.manager.set_direct(false);                       // back to mesh fragments (if the fetch carries on)
+    _ota_raw_n = 0; _ota_raw_head = 0;                  // never send leftover direct frames on the home channel
     L.last_secs = (_ms->getMillis() - L.on_at) / 1000;
   } else {
     L.last_secs = 0;
@@ -97,6 +141,8 @@ void Mesh::otaLaneStep() {
     L.end_at = now + (uint32_t)L.mins * 60000UL;
     L.saved_hops = oc.manager.max_hops();
     oc.manager.set_max_hops(0);                         // direct only while on the lane (see OtaContext::Lane)
+    L.direct_rx = 0;
+    if (L.role == LN::FETCH) oc.manager.set_direct(true);   // ask for 244-byte direct frames, not 160 B packets
     MESH_DEBUG_PRINTLN("OTA lane: on %.3f/%.1f/SF%u/CR%u for %u min", L.freq, L.bw, L.sf, L.cr, L.mins);
     if (L.pull_pending) {                               // target: the pull starts ON the lane
       L.pull_pending = false;

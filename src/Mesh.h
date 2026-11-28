@@ -182,6 +182,18 @@ protected:
   // OTA mesh-integration is centralized in Mesh::begin()/loop()/dispatch, so every role (repeater,
   // companion, room, sensor, ...) gets fetch/serve/apply without per-example wiring.
   static void otaSendAdapter(void* ctx, const uint8_t* msg, uint16_t len, bool flood);
+  // Direct frames (fast lane): OtaManager queues DATA here; the Dispatcher sends them when no packet is due.
+  static void otaSendDirectAdapter(void* ctx, const uint8_t* msg, uint16_t len, bool flood);
+  bool onRecvRaw(const uint8_t* raw, int len) override;
+  bool hasRawOutbound() const override { return _ota_raw_n != 0; }
+  int  takeRawOutbound(uint8_t* raw, int cap) override;
+#ifndef OTA_RAW_QUEUE
+#define OTA_RAW_QUEUE 10     // direct frames queued at once: one 2 KB block (9 slices) + 1 spare. ~2.5 KB RAM
+#endif
+  uint8_t  _ota_raw[OTA_RAW_QUEUE][255];
+  uint8_t  _ota_raw_len[OTA_RAW_QUEUE];
+  uint8_t  _ota_raw_head = 0, _ota_raw_n = 0;
+  uint32_t _ota_raw_drops = 0;
   unsigned long _next_ota_tick = 0;
   unsigned long _next_ota_announce = 0;   // auto-advertise our own fw: boot burst + every OTA_ANNOUNCE_INTERVAL
   uint8_t       _ota_announce_count = 0;  // adverts sent so far (boot burst before settling to daily)

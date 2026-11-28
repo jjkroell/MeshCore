@@ -322,13 +322,15 @@ bool handle_ota_command(const char* command, char* reply, mesh::MainBoard& board
     if (*rest == 0) {
       char fbuf[16]; snprintf(fbuf, sizeof fbuf, "%.3f", L.freq);
       if (L.role == LN::NONE) {
-        snprintf(reply, 160, "lane: off | last: %s %us | retries:%u",
-                 ENDS[L.last_end < 8 ? L.last_end : 0], (unsigned)L.last_secs, (unsigned)c.manager.stallRetries());
+        snprintf(reply, 160, "lane: off | last: %s %us | retries:%u | direct:%u%s",
+                 ENDS[L.last_end < 8 ? L.last_end : 0], (unsigned)L.last_secs, (unsigned)c.manager.stallRetries(),
+                 (unsigned)L.direct_rx, c.manager.directFellBack() ? " (seeder sent packets)" : "");
       } else {
         unsigned left = L.on_air ? (unsigned)((int32_t)(L.end_at - millis()) / 1000) : 0;
-        snprintf(reply, 160, "lane: %s %s %s/%.1f/SF%u/CR%u | %us left | heard:%s | retries:%u",
+        snprintf(reply, 160, "lane: %s %s %s/%.1f/SF%u/CR%u | %us left | heard:%s | retries:%u | direct:%u%s",
                  L.role == LN::FETCH ? "fetch" : "serve", L.on_air ? "ON" : "arming", fbuf, L.bw,
-                 (unsigned)L.sf, (unsigned)L.cr, left, L.heard ? "yes" : "no", (unsigned)c.manager.stallRetries());
+                 (unsigned)L.sf, (unsigned)L.cr, left, L.heard ? "yes" : "no", (unsigned)c.manager.stallRetries(),
+                 (unsigned)L.direct_rx, c.manager.directFellBack() ? " (seeder sent packets)" : "");
       }
     } else if (strcmp(rest, "off") == 0) {
       if (L.role == LN::NONE) { strcpy(reply, "lane: already off"); return true; }

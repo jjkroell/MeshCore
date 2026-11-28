@@ -89,12 +89,14 @@ bool decode_manifest(const uint8_t* buf, uint16_t len, ManifestMsg& m) {
 
 uint16_t encode_req(uint8_t* buf, uint16_t cap, const ReqMsg& m) {
   W w(buf, cap); w.u8(OTA_REQ); w.raw(m.manifest_id, 4); w.u16(m.block_idx); w.u16(m.want_mask);
+  if (m.flags) w.u8(m.flags);                 // optional; omitted when 0 so the classic REQ is byte-identical
   return w.ok ? w.n : 0;
 }
 bool decode_req(const uint8_t* buf, uint16_t len, ReqMsg& m) {
   R r(buf, len); if (r.u8() != OTA_REQ) return false;
   const uint8_t* id = r.raw(4); if (id) memcpy(m.manifest_id, id, 4);
   m.block_idx = r.u16(); m.want_mask = r.u16();
+  m.flags = (r.ok && r.remaining() > 0) ? r.u8() : 0;
   return r.ok;
 }
 

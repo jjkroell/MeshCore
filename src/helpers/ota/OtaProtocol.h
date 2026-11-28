@@ -64,7 +64,31 @@ struct ManifestMsg {
 // offset k*OTA_FRAG_DATA). A fetcher requests the full mask ((1<<nf)-1) for a fresh block and only the
 // missing bits to recover holes, so a lost fragment costs one fragment to re-send — not the whole block
 // (saves airtime and avoids the re-REQ colliding with a multi-fragment burst on half-duplex radios).
-struct ReqMsg { uint8_t manifest_id[4]; uint16_t block_idx; uint16_t want_mask; };
+// Optional trailing `flags` byte (written only when non-zero, so the classic 9-byte REQ is unchanged; old
+// decoders read the first 9 bytes and ignore the rest). bit0 = OTA_REQF_DIRECT: "I'm on a fast lane — send
+// this block's DATA as direct frames, sliced by ota_frag_len(block_size, true)". A server that can't
+// (or an old one) answers with normal 160-byte fragments, and the fetcher falls back (OtaManager::handleData).
+struct ReqMsg { uint8_t manifest_id[4]; uint16_t block_idx; uint16_t want_mask; uint8_t flags; };
+static const uint8_t OTA_REQF_DIRECT = 0x01;
+
+// ---- Direct frames (fast lane only) ----
+// A raw LoRa frame that is NOT a MeshCore packet: [OTA_DIRECT_HDR][0x00][one OTA message, <= 253 B]. The
+// header byte has MeshCore version bits = 3 (reserved), so every stock node's parser rejects it before
+// reading anything else; it is never relayed (zero-hop by construction). It lifts the 184-byte packet
+// payload cap, so a DATA fragment carries up to 244 bytes instead of 160. Same header as mikecarper's
+// fork (v4 | PAYLOAD_TYPE_OTA | ROUTE_DIRECT), though the two are not otherwise wire-compatible.
+static const uint8_t  OTA_DIRECT_HDR = 0xF2;
+static const uint16_t OTA_DIRECT_HDR_LEN = 2;
+static const uint16_t OTA_DIRECT_MSG_MAX = 255 - OTA_DIRECT_HDR_LEN;   // 253
+static const uint16_t OTA_DATA_HDR_LEN = 9;                            // type1 + mid4 + block2 + off2
+static const uint16_t OTA_DIRECT_FRAG_MAX = OTA_DIRECT_MSG_MAX - OTA_DATA_HDR_LEN;   // 244
+// Unwrap a received raw frame: true (and msg/len set) if it is a well-formed direct OTA frame.
+inline bool ota_direct_unwrap(const uint8_t* raw, int len, const uint8_t*& msg, uint16_t& mlen) {
+  if (!raw || len < (int)OTA_DIRECT_HDR_LEN + 1 || len > 255 || raw[0] != OTA_DIRECT_HDR || raw[1] != 0)
+    return false;
+  msg = raw + OTA_DIRECT_HDR_LEN; mlen = (uint16_t)(len - OTA_DIRECT_HDR_LEN);
+  return true;
+}
 
 // ---- OTA_DATA: one self-describing fragment of a block's data (proof is fetched separately) ----
 // body: manifest_id(4) block_idx(2) frag_off(2) data[]

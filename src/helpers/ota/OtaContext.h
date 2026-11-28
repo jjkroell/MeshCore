@@ -198,6 +198,7 @@ struct OtaContext {
     // last finished lane (for `ota lane`)
     uint8_t  last_end = E_NONE;
     uint32_t last_secs = 0;
+    uint32_t direct_rx = 0;           // direct frames received this lane (fast-lane DATA)
   } lane;
   bool lane_supported = false;     // set by Mesh::begin(): this firmware can retune its radio at runtime
 

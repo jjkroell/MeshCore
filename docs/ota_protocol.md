@@ -386,7 +386,8 @@ All offsets after the 1-byte type. Encoders/decoders in `OtaProtocol.cpp`; const
 ```
 OTA_GET_MANIFEST:  manifest_id[4]  want_mask(uint16)   # bit k = send manifest fragment k; 0xFFFF = all
 OTA_MANIFEST:      manifest_id[4]  frag_idx(1)  frag_total(1)  bytes[]     # up to OTA_MF_FRAG=176 B/frag
-OTA_REQ:           manifest_id[4]  block_idx(uint16)  want_mask(uint16)    # bit k = send fragment k of block
+OTA_REQ:           manifest_id[4]  block_idx(uint16)  want_mask(uint16)  [flags(1)]   # bit k = fragment k;
+                   # flags optional (sent only when non-zero): bit0 = DIRECT (fast lane, see below)
 OTA_DATA:          manifest_id[4]  block_idx(uint16)  frag_off(uint16)  data[]   # up to OTA_FRAG_DATA=160 B
 OTA_REQ_PROOF:     manifest_id[4]  block_idx(uint16)
 OTA_PROOF:         manifest_id[4]  block_idx(uint16)  n_proof(1)  proof[]   # n_proof × 4 bytes
@@ -406,6 +407,19 @@ OTA_LEAVES:        manifest_id[4]  frag_idx(1)  frag_total(1)  bytes[]      # up
   `OTA_LEAVES_MAXFRAG=16` fragments (`OTA_DIFF_MAX_BLOCKS=704` blocks); larger images just fall back to a full
   fetch. **Normal P2P nodes never use this** — they target only the blocks they want; the only always-on part
   is answering `OTA_GET_LEAVES` with leaves the node already holds, so any node's firmware can be captured.
+
+- **Fast-lane direct frames.** While both nodes are on an `ota lane`, the fetcher sets REQ `flags` bit0.
+  A server that can send them answers with *direct frames* instead of mesh packets: a raw LoRa frame
+  `[0xF2][0x00][OTA_DATA …]` (≤ 255 B). `0xF2` has MeshCore version bits = 3, which every stock parser rejects,
+  so other nodes drop it unread and it is never relayed. Slices are `ota_frag_len(block_size, true)`: the
+  fewest slices of ≤ 244 B, spread evenly (2 KB → 9 × 228 B; 1 KB → 5 × 205 B), derived from the signed
+  block size so no slice size goes on the wire. REQ/REQ_PROOF/PROOF stay normal (zero-hop) packets. A server
+  without direct support answers with 160 B mesh fragments; the fetcher sees a mesh `OTA_DATA` while in direct
+  mode, drops its partial block and continues with mesh slicing for the rest of the fetch. Direct frames are
+  only accepted while the receiver is on a lane, and only sent when no mesh packet is due.
+- **Block size.** Containers may use 1 KB or 2 KB blocks (`OTA_MAX_BLOCK = 2048`; a 2 KB block is 13 mesh
+  fragments, within the 16-bit `want_mask`). 2 KB halves the per-block round trips; firmware from before
+  this change refuses a 2 KB container at the manifest step.
 
 - **Block ⇆ fragments:** a 1 KB block is split into self-describing `OTA_DATA` fragments. `frag_off` is the
   byte offset of `data` within the block, so the global position is `block_idx*block_size + frag_off` —

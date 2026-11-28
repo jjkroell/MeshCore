@@ -132,6 +132,22 @@ def main():
     lines.append(f"static const uint32_t SIM_MOTA_1K_LEN = {len(sim1k_blob)};")
     lines.append(f"static const uint32_t SIM_MOTA_1K_BLOCKS = {sm1k.block_count};")
 
+    # 2 KB-block signed .mota over a larger image (several blocks + a short last block): exercises the
+    # 2 KB block path, both with 160-byte mesh fragments (13 per block) and the larger direct-frame slices.
+    # Uses its OWN random stream so the vectors above stay byte-identical.
+    rng2k = random.Random(2048)
+    sim2k_fw = bytes(rng2k.getrandbits(8) for _ in range(7000))
+    sim2k_image, _ = ml.ensure_endf(sim2k_fw)
+    sm2k = ml.build_manifest(target_id=0xCAFEBABE, fw_version=ml.pack_version("3.0.0"),
+                             image_size=len(sim2k_image), payload=sim2k_image, block_size=2048,
+                             image_hash=ml.mh32(sim2k_image), codec_id=ml.CODEC_FULL,
+                             is_full=True, sign_priv=sim_priv)
+    sim2k_blob = ml.build_container(sm2k, sim2k_image)
+    lines.append("// 2 KB-block signed .mota (13 mesh fragments or 9 direct slices per block)")
+    lines.append(_carr("SIM_MOTA_2K", sim2k_blob))
+    lines.append(f"static const uint32_t SIM_MOTA_2K_LEN = {len(sim2k_blob)};")
+    lines.append(f"static const uint32_t SIM_MOTA_2K_BLOCKS = {sm2k.block_count};")
+
     # detools sequential+crle delta vector: base image, the real detools 0.53.0 patch, and the
     # expected target image. The native test applies DT_PATCH to DT_BASE with the *vendored detools
     # C decoder* (src/helpers/ota/detools) and must reproduce DT_TARGET byte-for-byte -- proving the

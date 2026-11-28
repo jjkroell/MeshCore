@@ -7,6 +7,7 @@
 #include "OtaStore.h"
 #include "MotaContainer.h"
 #include "OtaSource.h"
+#include "OtaProtocol.h"   // direct-frame constants (ota_frag_len)
 
 // Transport-agnostic OTA session engine (docs/ota_protocol.md §5/§8). It SERVES a complete `.mota`
 // (answering GET_MANIFEST / REQ) and/or FETCHES one into an OtaStore (verifying every block against
@@ -32,7 +33,10 @@ typedef bool (*ServeReadFn)(void* ctx, uint32_t off, uint8_t* buf, uint32_t len)
 #endif
 
 #ifndef OTA_MAX_BLOCK
-#define OTA_MAX_BLOCK 1024          // largest logical block (merkle leaf unit) = reassembly buffer size
+#define OTA_MAX_BLOCK 2048          // largest logical block (merkle leaf unit) = reassembly buffer size.
+                                    // 2 KB halves the per-block REQ/DATA/REQ_PROOF/PROOF round trips vs 1 KB;
+                                    // 1 KB (and smaller) containers are still accepted. Build with
+                                    // `motatool build --block-size 2048`.
 #endif
 #ifndef OTA_CHECKPOINT_BLOCKS
 #define OTA_CHECKPOINT_BLOCKS 4     // persist progress (store.checkpoint) every N committed blocks (resume)
@@ -103,6 +107,18 @@ typedef bool (*ServeReadFn)(void* ctx, uint32_t off, uint8_t* buf, uint32_t len)
 #ifndef OTA_FRAG_DATA
 #define OTA_FRAG_DATA 160           // data bytes per DATA fragment (<= MAX_PACKET_PAYLOAD - 9-byte header)
 #endif
+// The REQ want_mask / reassembly bitmap is 16 bits, so a block may span at most 16 fragments.
+static_assert((OTA_MAX_BLOCK + OTA_FRAG_DATA - 1) / OTA_FRAG_DATA <= 16, "OTA block needs > 16 mesh fragments");
+
+// Fragment (slice) length for a block of `bs` bytes. Mesh packets use the fixed OTA_FRAG_DATA (160). Direct
+// frames (fast lane) use the fewest slices that fit OTA_DIRECT_FRAG_MAX (244) and then spread the block
+// evenly over them, so a 2 KB block is 9 x 228 B and a 1 KB block 5 x 205 B. Both ends derive it from the
+// signed manifest's block size, so no slice size is ever sent on the wire.
+inline uint32_t ota_frag_len(uint32_t bs, bool direct) {
+  if (!direct || bs == 0) return OTA_FRAG_DATA;
+  uint32_t nf = (bs + OTA_DIRECT_FRAG_MAX - 1) / OTA_DIRECT_FRAG_MAX;
+  return (bs + nf - 1) / nf;
+}
 // nRF52 note: a flash page-erase halts the CPU (~85 ms, code runs from flash) and starves the LoRa RX,
 // so writing to flash on every received packet drops in-flight DATA and the transfer stalls. The SD-safe
 // driver (Adafruit flash_nrf5x) always erases on flush, so there is no erase-free write; instead
@@ -255,7 +271,18 @@ public:
   // This node's id (pubkey[0:4]), stamped into adverts we send so receivers can count distinct seeders.
   void set_seeder_id(const uint8_t* id4) { if (id4) for (int i = 0; i < 4; i++) _seeder_id[i] = id4[i]; }
 
-  void on_message(const uint8_t* msg, uint16_t len);   // feed one received OTA message
+  // Feed one received OTA message. `via_direct` = it arrived as a direct frame (fast lane), not a packet.
+  void on_message(const uint8_t* msg, uint16_t len, bool via_direct = false);
+
+  // --- direct frames (fast lane) ---
+  // Sender for direct frames (raw 255-byte LoRa frames, zero-hop). nullptr = this node can't send them, so it
+  // always answers a direct REQ with normal mesh fragments. Uses the same ctx as the normal sender.
+  void set_direct_sender(OtaSend fn) { _send_direct = fn; }
+  // Fetch side: ask servers for direct frames (set while this node is on a fast lane). Changing it drops the
+  // in-flight block's partial reassembly, because the slice size changes.
+  void set_direct(bool on) { if (on != _direct) { _direct = on; _direct_fell_back = false; clearReassembly(); } }
+  bool direct() const { return _direct; }
+  bool directFellBack() const { return _direct_fell_back; }   // server answered with mesh fragments instead
   void loop();                                         // drive fetch (re-request missing blocks)
 
   // Drop the current fetch session back to IDLE (so a fresh `ota pull` / advert starts a new one). Also
@@ -309,7 +336,7 @@ private:
   void diffStep();                                       // diff one batch of seed blocks per loop tick
   void freeLeaves();                                     // release the heap leaves buffer + diff state
   void handleReq(const uint8_t* m, uint16_t n);
-  void handleData(const uint8_t* m, uint16_t n);
+  void handleData(const uint8_t* m, uint16_t n, bool via_direct);
   void handleReqProof(const uint8_t* m, uint16_t n);
   void handleProof(const uint8_t* m, uint16_t n);
   void startFetch(const uint8_t* mid, uint32_t target, bool validate = false);   // begin/resume a fetch
@@ -328,7 +355,8 @@ private:
   void serveFetched();                                    // after COMPLETE: re-seed the staged mota (epidemic)
   void unserveFetched();                                  // stop re-seeding (store about to be overwritten)
   void emitBlockData(const uint8_t* mid, uint32_t idx, const uint8_t* data, uint32_t blen,
-                     uint16_t want_mask);   // emit only the requested DATA fragments of one block
+                     uint32_t bs, uint16_t want_mask, bool direct);   // emit only the requested fragments
+  uint32_t fetchFragLen() const { return ota_frag_len(_fbs, _direct); }   // slice length for this fetch
   bool recentlyServed(uint32_t blk) const;                // a peer just broadcast this block's DATA?
   void noteOverheardData(const uint8_t* m, uint16_t n);   // remember overheard DATA (serve de-dup)
   void sendQuery(const uint8_t* seeder, const uint8_t* digest, uint32_t filter_target);  // ask a source for its catalog
@@ -341,7 +369,13 @@ private:
 
   uint32_t _target = 0;
   OtaSend  _send = nullptr;
+  OtaSend  _send_direct = nullptr;   // direct-frame sender (fast lane); nullptr = unsupported
   void*    _ctx = nullptr;
+  bool     _direct = false;          // fetch: request direct frames (see set_direct)
+  bool     _direct_fell_back = false;
+  // Block buffer for the serve paths (handleReq) and the warm-start diff. Kept off the stack: a 2 KB block
+  // on the nRF52's 4 KB loop-task stack would leave too little headroom.
+  uint8_t  _blk[OTA_MAX_BLOCK];
 
   // serve (multi-mota): view0 = our own fw / a RAM `.mota`; _srcv = the currently-loaded external mota.
   ServeView   _view0;
