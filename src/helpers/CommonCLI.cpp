@@ -4,6 +4,10 @@
 #include "AdvertDataHelpers.h"
 #include "TxtDataHelpers.h"
 #include <RTClib.h>
+#if defined(ENABLE_OTA)
+  #include "ota/OtaCli.h"
+  #include "ota/OtaContext.h"   // persist/sync OTA policy + signer allowlist with NodePrefs
+#endif
 
 #ifndef BRIDGE_MAX_BAUD
 #define BRIDGE_MAX_BAUD 115200
@@ -28,6 +32,7 @@ static bool isValidName(const char *n) {
 }
 
 void CommonCLI::loadPrefs(FILESYSTEM* fs) {
+  bool loaded = false;
   if (fs->exists("/prefs.json")) {
 #if defined(RP2040_PLATFORM)
     File file = fs->open("/prefs.json", "r");
@@ -36,15 +41,44 @@ void CommonCLI::loadPrefs(FILESYSTEM* fs) {
 #endif
     if (file) {
       _prefs->loadSerial(file);   // new Serial prefs
+      loaded = true;
       file.close();
     }
   } else if (fs->exists("/com_prefs")) {
     loadPrefsInt(fs, "/com_prefs");
+    loaded = true;
     if (savePrefs(fs)) {  // save to new Serial prefs
   //    fs->remove("/com_prefs");  // remove old
     }
   }
+#if defined(ENABLE_OTA)
+  if (loaded) syncOtaConfigFromPrefs();   // persisted OTA policy/keys -> OtaContext (else keep safe defaults)
+#endif
 }
+
+#if defined(ENABLE_OTA)
+// Push the persisted OTA policy + signer allowlist into the running OtaContext (called after load).
+void CommonCLI::syncOtaConfigFromPrefs() {
+  mesh::ota::OtaContext& c = mesh::ota::ota_ctx();
+  c.manager.set_autofetch(_prefs->ota_autofetch);
+  c.manager.set_checkpoint_blocks(_prefs->ota_checkpoint_blocks);
+  c.manager.set_advert_mins(_prefs->ota_advert_interval);
+  c.manager.set_max_hops(_prefs->ota_max_hops);
+  c.autoinstall = _prefs->ota_autoinstall;
+  {   // autolane: lanes are re-validated (set_lanes refuses anything a person couldn't have typed)
+    mesh::ota::LaneSpec ls[OTA_MAX_LANES];
+    uint8_t n = _prefs->ota_lane_count <= OTA_MAX_LANES ? _prefs->ota_lane_count : 0;
+    for (uint8_t i = 0; i < n; i++) ls[i] = mesh::ota::lane_unpack(&_prefs->ota_lanes[i * mesh::ota::OTA_LANE_PACKED]);
+    if (!c.manager.set_lanes(ls, n)) c.manager.set_lanes(nullptr, 0);
+    bool win_ok = _prefs->ota_win_start < 24 && _prefs->ota_win_end < 24 && _prefs->ota_win_utc >= -12 && _prefs->ota_win_utc <= 14;
+    c.manager.set_lane_window(_prefs->ota_win_on == 1 && win_ok, _prefs->ota_win_start, _prefs->ota_win_end, _prefs->ota_win_utc);
+    c.manager.set_autolane(_prefs->ota_autolane == 1 && c.lane_supported);
+  }
+  c.allow.clear();
+  for (uint8_t i = 0; i < _prefs->ota_signer_count && i < MAX_OTA_SIGNERS; i++)
+    c.allow.add(_prefs->ota_signers[i]);
+}
+#endif
 
 void CommonCLI::loadPrefsInt(FILESYSTEM* fs, const char* filename) {  // Legacy prefs loader
 #if defined(RP2040_PLATFORM)
@@ -102,7 +136,20 @@ void CommonCLI::loadPrefsInt(FILESYSTEM* fs, const char* filename) {  // Legacy 
     file.read((uint8_t *)&_prefs->flood_max_advert, sizeof(_prefs->flood_max_advert));             // 292
     file.read((uint8_t *)&_prefs->radio_fem_rxgain, sizeof(_prefs->radio_fem_rxgain));             // 293
     file.read((uint8_t *)&_prefs->cad_enabled, sizeof(_prefs->cad_enabled));                       // 294
-    // next: 295
+    // OTA config (295+). Default first so older prefs files (which lack these) keep conservative
+    // defaults: a short file makes the reads below no-ops (read returns 0 bytes, values unchanged).
+    _prefs->ota_autofetch = 0; _prefs->ota_autoinstall = 0; _prefs->ota_signer_count = 0;
+    _prefs->ota_checkpoint_blocks = 4;   // = OTA_CHECKPOINT_BLOCKS; older prefs lack it -> stays at default
+    _prefs->ota_advert_interval = 1440;  // = OTA_ADVERT_INTERVAL_MINS (24h); older prefs lack it -> stays default
+    _prefs->ota_max_hops = 3;            // = OTA_HOP_LIMIT_DEFAULT; older prefs lack it -> stays default
+    file.read((uint8_t *)&_prefs->ota_autofetch, sizeof(_prefs->ota_autofetch));                   // 295
+    file.read((uint8_t *)&_prefs->ota_autoinstall, sizeof(_prefs->ota_autoinstall));               // 296
+    file.read((uint8_t *)&_prefs->ota_signer_count, sizeof(_prefs->ota_signer_count));             // 297
+    file.read((uint8_t *)_prefs->ota_signers, sizeof(_prefs->ota_signers));                        // 298
+    file.read((uint8_t *)&_prefs->ota_checkpoint_blocks, sizeof(_prefs->ota_checkpoint_blocks));   // 426
+    file.read((uint8_t *)&_prefs->ota_advert_interval, sizeof(_prefs->ota_advert_interval));       // 428
+    file.read((uint8_t *)&_prefs->ota_max_hops, sizeof(_prefs->ota_max_hops));                     // 430
+    // next: 431
 
     // sanitise bad pref values
     _prefs->rx_delay_base = constrain(_prefs->rx_delay_base, 0, 20.0f);
@@ -134,6 +181,12 @@ void CommonCLI::loadPrefsInt(FILESYSTEM* fs, const char* filename) {  // Legacy 
     _prefs->rx_boosted_gain = constrain(_prefs->rx_boosted_gain, 0, 1); // boolean
     _prefs->radio_fem_rxgain = constrain(_prefs->radio_fem_rxgain, 0, 1); // boolean
     _prefs->cad_enabled = constrain(_prefs->cad_enabled, 0, 1); // boolean
+    _prefs->ota_autofetch = constrain(_prefs->ota_autofetch, 0, 2);
+    _prefs->ota_autoinstall = constrain(_prefs->ota_autoinstall, 0, 1);
+    if (_prefs->ota_checkpoint_blocks > 4096) _prefs->ota_checkpoint_blocks = 4;   // 0=never; cap absurd
+    if (_prefs->ota_advert_interval > 10080) _prefs->ota_advert_interval = 1440;   // 0=off; cap at 7 days
+    if (_prefs->ota_max_hops > 8) _prefs->ota_max_hops = 3;   // 0=direct only; cap absurd reach
+    if (_prefs->ota_signer_count > 4) _prefs->ota_signer_count = 0;     // corrupt count -> drop keys
 
     file.close();
   }
@@ -272,6 +325,34 @@ void CommonCLI::handleCommand(uint32_t sender_timestamp, char* command, char* re
       sprintf(reply, "%s (Build: %s)", _callbacks->getFirmwareVer(), _callbacks->getBuildDate());
     } else if (memcmp(command, "board", 5) == 0) {
       sprintf(reply, "%s", _board->getManufacturerName());
+#if defined(ENABLE_OTA)
+    } else if (memcmp(command, "ota", 3) == 0 && (command[3] == 0 || command[3] == ' ')) {
+      mesh::ota::ota_ctx().cli_local = (sender_timestamp == 0);   // USB serial (remote admin has a timestamp)
+      mesh::ota::handle_ota_command(command, reply, *_board);
+      mesh::ota::ota_ctx().cli_local = false;
+      if (mesh::ota::ota_ctx().config_dirty) {        // a policy/key changed via the CLI -> persist it
+        mesh::ota::OtaContext& c = mesh::ota::ota_ctx();
+        _prefs->ota_autofetch = c.manager.autofetch();
+        _prefs->ota_checkpoint_blocks = c.manager.checkpoint_blocks();
+        _prefs->ota_advert_interval = c.manager.advert_mins();
+        _prefs->ota_max_hops = c.lane.on_air ? c.lane.saved_hops : c.manager.max_hops();   // lane forces 0 temporarily
+        _prefs->ota_autoinstall = c.autoinstall;
+        _prefs->ota_autolane = c.manager.autolane() ? 1 : 0;
+        _prefs->ota_lane_count = c.manager.laneCount();
+        memset(_prefs->ota_lanes, 0, sizeof(_prefs->ota_lanes));
+        for (uint8_t i = 0; i < c.manager.laneCount(); i++)
+          mesh::ota::lane_pack(&_prefs->ota_lanes[i * mesh::ota::OTA_LANE_PACKED], *c.manager.laneAt(i));
+        _prefs->ota_win_on = c.manager.laneWindowOn() ? 1 : 0;
+        _prefs->ota_win_start = c.manager.laneWindowStart();
+        _prefs->ota_win_end = c.manager.laneWindowEnd();
+        _prefs->ota_win_utc = c.manager.laneWindowUtc();
+        _prefs->ota_signer_count = c.allow.count();
+        for (uint8_t i = 0; i < c.allow.count() && i < MAX_OTA_SIGNERS; i++)
+          memcpy(_prefs->ota_signers[i], c.allow.get(i), 32);
+        _callbacks->savePrefs();
+        c.config_dirty = false;
+      }
+#endif
     } else if (memcmp(command, "sensor get ", 11) == 0) {
       const char* key = command + 11;
       const char* val = _sensors->getSettingByKey(key);
