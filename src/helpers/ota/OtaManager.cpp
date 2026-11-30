@@ -525,15 +525,55 @@ bool OtaManager::sourceDirect(const uint8_t* seeder) const {
 // An auto-fetch candidate (wantRow said yes). Without autolane (or for a manual pull) fetch as before, on
 // the home channel. With autolane, only a DIRECT neighbour is asked for a lane; a further source is left
 // alone (one of our neighbours will get the update and offer it to us).
+// Sources are judged one by one: one that can't do a lane (a desk radio with autolane off, one away on
+// another lane) doesn't stop us asking another neighbour that has the same update. While we're waiting on
+// or asking one source, another one offering the update is noted, and asked as soon as the first says no or
+// stays silent (at once if we're only sitting out a back-off).
 void OtaManager::considerFetch(const uint8_t* mid, uint32_t target, const uint8_t* src, bool src_direct) {
   bool manual = _have_desired_mid || _desired_target;
   if (manual || !autolaneActive()) { startFetch(mid, target); return; }
-  if (_nolane_set && memcmp(_nolane_mid, mid, 4) == 0) { startFetch(mid, target); return; }   // old-fw neighbour
-  if (_al_state != AL_IDLE) return;                // already negotiating / waiting for one
+  if (_nolane_set && memcmp(_nolane_mid, mid, 4) == 0) { startFetch(mid, target); return; }   // gave up on lanes
   if (!src_direct) return;
-  memcpy(_al_mid, mid, 4); memcpy(_al_peer, src, 4); _al_target = target;
+  if (alBad(mid, src)) {                           // this source can't do a lane: wait a while for one that can
+    if (_al_state == AL_IDLE) {
+      memcpy(_al_mid, mid, 4); memcpy(_al_peer, src, 4); _al_target = target; _al_alt_set = false;
+      alWait(OTA_AL_OFF_WAIT_MS, LANE_R_OFF);       // alTick fetches on the home channel when it runs out
+    }
+    return;
+  }
+  if (_al_state != AL_IDLE) {                      // already negotiating / waiting
+    if (memcmp(mid, _al_mid, 4) == 0 && memcmp(src, _al_peer, 4) != 0) {
+      memcpy(_al_alt, src, 4); _al_alt_set = true;
+      if (_al_state == AL_WAIT) alSwitchToAlt();   // only sitting out a back-off: ask the other one now
+    }
+    return;
+  }
+  memcpy(_al_mid, mid, 4); memcpy(_al_peer, src, 4); _al_target = target; _al_alt_set = false;
   _al_spec = 0; _al_tries = 0; _al_rounds = 0; _al_reason = LANE_R_NONE;
   alTry();
+}
+
+bool OtaManager::alBad(const uint8_t* mid, const uint8_t* peer) const {
+  if (!_al_n_bad || memcmp(mid, _al_bad_mid, 4) != 0) return false;
+  for (uint8_t i = 0; i < _al_n_bad; i++)
+    if (memcmp(_al_bad[i], peer, 4) == 0) return true;
+  return false;
+}
+
+void OtaManager::alMarkBad() {
+  if (memcmp(_al_bad_mid, _al_mid, 4) != 0) { memcpy(_al_bad_mid, _al_mid, 4); _al_n_bad = 0; }   // new update
+  if (alBad(_al_mid, _al_peer)) return;
+  if (_al_n_bad < OTA_AL_BAD) memcpy(_al_bad[_al_n_bad++], _al_peer, 4);
+}
+
+bool OtaManager::alSwitchToAlt() {
+  if (!_al_alt_set) return false;
+  _al_alt_set = false;
+  if (memcmp(_al_alt, _al_peer, 4) == 0 || alBad(_al_mid, _al_alt)) return false;
+  memcpy(_al_peer, _al_alt, 4);
+  _al_spec = 0; _al_tries = 0; _al_rounds = 0; _al_reason = LANE_R_NONE;
+  alTry();
+  return true;
 }
 
 void OtaManager::sendLane(uint8_t kind, const uint8_t* to, const uint8_t* mid, const LaneSpec& l, uint8_t reason) {
@@ -570,11 +610,15 @@ void OtaManager::alTick() {
   if (_inv_pending && (int32_t)(_now_ms - _inv_at) >= (int32_t)OTA_AL_INVITE_MS) { _inv_pending = false; inviteNext(); }
   if (_al_state == AL_ASKING && (int32_t)(_now_ms - _al_next) >= 0) {
     if (_al_tries < OTA_AL_ASKS_PER_ROUND) { alTry(); return; }
-    // No answer at all. It may be on someone else's lane right now (deaf to the home channel), so back off;
-    // only after several silent rounds conclude its firmware has no autolane.
-    if (++_al_rounds >= OTA_AL_NOREPLY_ROUNDS) { alFallback(); return; }
+    // No answer at all. It may be on someone else's lane right now (deaf to the home channel). If another
+    // neighbour has offered the update meanwhile, ask that one; otherwise back off, and only after several
+    // silent rounds conclude its firmware has no autolane.
+    if (alSwitchToAlt()) return;
+    if (++_al_rounds >= OTA_AL_NOREPLY_ROUNDS) { alMarkBad(); alFallback(); return; }
     alWait(OTA_AL_BACKOFF_MS + rngNext() % OTA_AL_BACKOFF_MS, LANE_R_NONE);
   } else if (_al_state == AL_WAIT && (int32_t)(_now_ms - _al_next) >= 0) {
+    // waited for a lane-capable neighbour after this source said it can't: fetch the normal way after all
+    if (_al_reason == LANE_R_OFF && alBad(_al_mid, _al_peer)) { alFallback(); return; }
     alTry();
   }
 }
@@ -664,9 +708,12 @@ void OtaManager::handleLane(const uint8_t* m, uint16_t n) {
   } else if (lm.kind == LANE_BUSY) {
     switch (lm.reason) {
       case LANE_R_NOLANE:                                          // try our next approved lane
-        if (++_al_spec < _n_lanes) { _al_tries = 0; alTry(); } else alFallback();
+        if (++_al_spec < _n_lanes) { _al_tries = 0; alTry(); break; }
+        // fall through: none of our lanes is on its list
+      case LANE_R_OFF:                                             // it can't do a lane with us: try another
+        alMarkBad();                                               // neighbour, or wait a while for one
+        if (!alSwitchToAlt()) alWait(OTA_AL_OFF_WAIT_MS, LANE_R_OFF);
         break;
-      case LANE_R_OFF: alFallback(); break;                        // its autolane is off: normal fetch
       case LANE_R_NOTHAVE: alReset(); _al_reason = LANE_R_NOTHAVE; break;
       case LANE_R_WINDOW: alWait(600000UL + rngNext() % 300000UL, LANE_R_WINDOW); break;
       default: alWait(OTA_AL_BACKOFF_MS / 3 + rngNext() % OTA_AL_BACKOFF_MS, lm.reason); break;   // busy/nearby
