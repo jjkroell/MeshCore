@@ -1,0 +1,395 @@
+// Automatic fast lane (autolane): the OTA_LANE handshake, the time window, one lane at a time, and hop-by-hop
+// spread — driven by a small mesh simulator that models CHANNELS: a node on a lane only hears nodes on the same
+// lane, and nodes on the home channel don't hear the lane. The lane driver below plays the part Mesh plays on a
+// device (retune ~2 s after the handshake, start the fetch once on the lane, come home when the fetch ends or
+// the lane goes quiet, beacon soon after completing).
+#include <gtest/gtest.h>
+#include <cstring>
+#include <functional>
+#include <memory>
+#include <vector>
+
+#include "helpers/ota/OtaStore.h"
+#include "helpers/ota/OtaProtocol.h"
+#include "helpers/ota/OtaManager.h"
+#include "mota_vectors.h"
+
+using namespace mesh::ota;
+
+// ---------------- pure pieces ----------------
+
+TEST(OtaAutolane, LaneMessageRoundTrip) {
+  LaneMsg a;
+  a.kind = LANE_OK;
+  uint8_t to[4] = {1, 2, 3, 4}, from[4] = {5, 6, 7, 8}, mid[4] = {0xEB, 0x98, 0x2B, 0x22};
+  memcpy(a.to, to, 4); memcpy(a.from, from, 4); memcpy(a.mid, mid, 4);
+  a.lane = lane_spec_make(915.5f, 500, 5, 5, 20);
+  a.reason = LANE_R_NONE;
+  uint8_t b[64];
+  uint16_t n = encode_lane(b, sizeof(b), a);
+  ASSERT_EQ(n, 25);
+  EXPECT_EQ(b[0], OTA_LANE);
+  LaneMsg d;
+  ASSERT_TRUE(decode_lane(b, n, d));
+  EXPECT_EQ(d.kind, LANE_OK);
+  EXPECT_EQ(0, memcmp(d.to, to, 4)); EXPECT_EQ(0, memcmp(d.from, from, 4)); EXPECT_EQ(0, memcmp(d.mid, mid, 4));
+  EXPECT_EQ(d.lane.f_khz, 915500u); EXPECT_EQ(d.lane.bw10, 50000); EXPECT_EQ(d.lane.sf, 5); EXPECT_EQ(d.lane.mins, 20);
+  EXPECT_FALSE(decode_lane(b, n - 1, d));                    // truncated
+  b[1] = 9; EXPECT_FALSE(decode_lane(b, n, d));              // unknown kind
+}
+
+TEST(OtaAutolane, LaneListParsing) {
+  LaneSpec l[OTA_MAX_LANES];
+  ASSERT_EQ(ota_parse_lane_list("915.5,500,5,5,20; 920,500,7,5", l, OTA_MAX_LANES), 2);
+  EXPECT_EQ(l[0].f_khz, 915500u); EXPECT_EQ(l[0].mins, 20);
+  EXPECT_EQ(l[1].f_khz, 920000u); EXPECT_EQ(l[1].sf, 7); EXPECT_EQ(l[1].mins, 20);   // MIN defaults to 20
+  EXPECT_EQ(ota_parse_lane_list("915.5,62.5,5,5", l, OTA_MAX_LANES), 1);
+  EXPECT_EQ(l[0].bw10, 6250);
+  EXPECT_TRUE(lane_valid(l[0]));
+  EXPECT_EQ(ota_parse_lane_list("915.5,500,5,5;920,50,5,5", l, OTA_MAX_LANES), -1);   // bad BW: whole list refused
+  EXPECT_EQ(ota_parse_lane_list("1,2;3,4;5,6;7,8", l, OTA_MAX_LANES), -1);
+  EXPECT_EQ(ota_parse_lane_list("915,500,5,5;916,500,5,5;917,500,5,5;918,500,5,5", l, OTA_MAX_LANES), -1);  // > 3
+  EXPECT_EQ(ota_parse_lane_list("", l, OTA_MAX_LANES), -1);
+  // packed form survives a round trip
+  uint8_t p[OTA_LANE_PACKED]; lane_pack(p, l[0]);
+  LaneSpec u = lane_unpack(p);
+  EXPECT_TRUE(lane_same(u, l[0])); EXPECT_EQ(u.mins, l[0].mins);
+  LaneSpec bad = u; bad.bw10 = 5000; EXPECT_FALSE(lane_valid(bad));
+}
+
+TEST(OtaAutolane, TimeWindow) {
+  const uint32_t T10UTC = 1795773600UL;                      // 2026-11-27 10:00:00 UTC
+  uint8_t a, b; int8_t o;
+  ASSERT_TRUE(ota_parse_window("2-5 -8", a, b, o)); EXPECT_EQ(a, 2); EXPECT_EQ(b, 5); EXPECT_EQ(o, -8);
+  ASSERT_TRUE(ota_parse_window("23-4", a, b, o)); EXPECT_EQ(o, 0);
+  EXPECT_FALSE(ota_parse_window("2", a, b, o));
+  EXPECT_FALSE(ota_parse_window("2-25", a, b, o));
+  EXPECT_FALSE(ota_parse_window("2-5 x", a, b, o));
+  EXPECT_TRUE(ota_lane_window_open(0, false, 2, 5, 0));                     // window off: always
+  EXPECT_FALSE(ota_lane_window_open(1000, true, 2, 5, -8));                 // clock never set: closed
+  EXPECT_TRUE(ota_lane_window_open(T10UTC, true, 2, 5, -8));                // 10:00 UTC = 02:00 PST
+  EXPECT_FALSE(ota_lane_window_open(T10UTC + 3 * 3600, true, 2, 5, -8));    // 05:00 PST: end is exclusive
+  EXPECT_FALSE(ota_lane_window_open(T10UTC, true, 2, 5, 0));                // 10:00 UTC
+  EXPECT_TRUE(ota_lane_window_open(T10UTC, true, 23, 11, 0));               // wraps midnight
+  EXPECT_FALSE(ota_lane_window_open(T10UTC + 2 * 3600, true, 23, 11, 0));
+  EXPECT_TRUE(ota_lane_window_open(T10UTC, true, 7, 7, 0));                 // start == end: all day
+}
+
+// ---------------- mesh simulator with channels ----------------
+
+namespace {
+const uint32_t WALL0 = 1795773600UL;                          // 10:00 UTC
+const LaneSpec LANE_A = lane_spec_make(915.5f, 500, 5, 5, 20);
+const LaneSpec LANE_B = lane_spec_make(920.0f, 500, 5, 5, 20);
+
+struct LNode {
+  int idx = 0;
+  uint8_t id[4] = {0};
+  OtaManager m;
+  OtaStoreRam<8192> store;
+  uint32_t ch = 0;                 // 0 = home channel, else the lane's f_khz
+  // the "Mesh" side of a lane
+  int pend_role = 0; LaneSpec pend{}; uint8_t pmid[4] = {0}; uint32_t ptarget = 0; uint32_t arm_at = 0;
+  int role = 0; uint32_t on_at = 0, last_rx = 0; bool heard = false, bye = false;
+  bool was_complete = false; uint32_t announce_at = 0;
+  std::vector<uint32_t> lanes_used;
+  std::vector<std::pair<uint32_t, uint32_t>> spans;   // [on lane, back home] times
+};
+
+struct QMsg { int from, to; std::vector<uint8_t> b; uint32_t ch; bool direct; };
+std::vector<std::unique_ptr<LNode>> N;
+std::vector<std::vector<int>> ADJ;
+std::vector<std::vector<uint8_t>> HOPS;    // hop count a message from i is received with at j (default 0)
+std::vector<QMsg> Q; size_t QH = 0;
+uint32_t CLK = 0, WALL = WALL0;
+int home_data = 0, lane_data = 0, max_on_lane = 0, invites = 0;
+std::function<bool(const QMsg&)> DROP;
+
+void enqueue(LNode* s, const uint8_t* msg, uint16_t len, bool direct) {
+  if (len && msg[0] == OTA_DATA) { if (s->ch) lane_data++; else home_data++; }
+  if (len > 1 && msg[0] == OTA_LANE && msg[1] == LANE_INVITE) invites++;
+  for (int nb : ADJ[s->idx]) Q.push_back({s->idx, nb, std::vector<uint8_t>(msg, msg + len), s->ch, direct});
+}
+void send_fn(void* ctx, const uint8_t* msg, uint16_t len, bool) { enqueue((LNode*)ctx, msg, len, false); }
+void direct_fn(void* ctx, const uint8_t* msg, uint16_t len, bool) { enqueue((LNode*)ctx, msg, len, true); }
+
+bool starter(void* ctx, uint8_t role, const LaneSpec& l, const uint8_t* mid, uint32_t target) {
+  LNode* s = (LNode*)ctx;
+  if (s->role || s->pend_role) return false;
+  s->pend_role = role; s->pend = l; memcpy(s->pmid, mid, 4); s->ptarget = target; s->arm_at = CLK + 2000;
+  return true;
+}
+
+void lane_step(LNode& n) {
+  if (n.pend_role && CLK >= n.arm_at) {          // retune
+    n.role = n.pend_role; n.pend_role = 0;
+    n.ch = n.pend.f_khz; n.on_at = CLK; n.last_rx = CLK; n.heard = false;
+    n.lanes_used.push_back(n.ch);
+    n.spans.push_back({CLK, 0});
+    if (n.role == OtaManager::LANE_ROLE_FETCH) { n.m.set_direct(true); n.m.set_clock(CLK); n.m.fetchNow(n.pmid, n.ptarget); }
+  }
+  if (n.role) {
+    bool end;
+    if (n.role == OtaManager::LANE_ROLE_FETCH) {
+      auto fs = n.m.fetchState();
+      bool fin = fs == OtaManager::COMPLETE || fs == OtaManager::FAILED || fs == OtaManager::IDLE
+                 || CLK - n.last_rx > 60000 || (!n.heard && CLK - n.on_at > 30000);
+      if (fin && !n.bye) { n.bye = true; n.m.set_clock(CLK); n.m.lane_bye(); return; }   // goodbye on the lane
+      end = n.bye;
+    } else {
+      end = n.m.takeServePeerLeft() || (n.heard && CLK - n.last_rx > 15000) || (!n.heard && CLK - n.on_at > 30000);
+    }
+    if (end) {
+      int r = n.role; n.role = 0; n.ch = 0; n.bye = false;
+      if (!n.spans.empty()) n.spans.back().second = CLK;
+      n.m.set_direct(false); n.m.set_clock(CLK);
+      n.m.on_lane_end((uint8_t)r, n.m.fetchState() == OtaManager::COMPLETE);
+    }
+  }
+  bool complete = n.m.fetchState() == OtaManager::COMPLETE;        // Mesh: beacon soon after completing
+  if (complete && !n.was_complete) n.announce_at = CLK + 5000;
+  n.was_complete = complete;
+  if (n.announce_at && CLK >= n.announce_at && !n.role) { n.announce_at = 0; n.m.announce(); }
+}
+
+LNode* add_node(bool fetcher, bool autolane = true, std::vector<LaneSpec> lanes = {LANE_A}) {
+  N.emplace_back(new LNode());
+  LNode* n = N.back().get();
+  n->idx = (int)N.size() - 1;
+  n->id[0] = (uint8_t)(0x10 + n->idx); n->id[1] = 0xA1; n->id[2] = 0xB2; n->id[3] = 0xC3;
+  n->m.begin(fetcher ? SIM_TARGET_ID : 0, send_fn, n);
+  n->m.set_seeder_id(n->id);
+  n->m.set_direct_sender(direct_fn);
+  n->m.set_lane_starter(starter);
+  n->m.set_fetch_store(&n->store);
+  if (fetcher) n->m.set_autofetch(OtaManager::AUTOFETCH_ANY);
+  n->m.set_lanes(lanes.data(), (uint8_t)lanes.size());
+  n->m.set_autolane(autolane);
+  return n;
+}
+
+void reset(std::vector<std::vector<int>> adj) {
+  N.clear(); ADJ = adj; Q.clear(); QH = 0; CLK = 0; WALL = WALL0;
+  HOPS.assign(adj.size(), std::vector<uint8_t>(adj.size(), 0));
+  home_data = lane_data = max_on_lane = invites = 0; DROP = nullptr;
+}
+
+// Run until `done` or `max_ms` of simulated time. Deliver queued messages instantly; when the air is quiet,
+// advance the clock 1 s and tick every node (loop + lane driver).
+void run(uint32_t max_ms, std::function<bool()> done = nullptr) {
+  uint32_t end = CLK + max_ms;
+  long guard = 0;
+  while (CLK < end && guard++ < 20000000L) {
+    if (QH < Q.size()) {
+      QMsg q = Q[QH++];
+      if (QH > 4096) { Q.erase(Q.begin(), Q.begin() + (long)QH); QH = 0; }
+      LNode* d = N[q.to].get();
+      if (d->ch != q.ch) continue;                       // different channel: not heard
+      if (DROP && DROP(q)) continue;
+      if (d->role) { d->last_rx = CLK; d->heard = true; }
+      d->m.set_clock(CLK); d->m.set_wallclock(WALL + CLK / 1000);
+      d->m.set_rx_hops(HOPS[q.from][q.to]);
+      d->m.on_message(q.b.data(), (uint16_t)q.b.size(), q.direct);
+    } else {
+      if (done && done()) return;
+      CLK += 1000;
+      int on_lane = 0;
+      for (auto& n : N) {
+        n->m.set_clock(CLK); n->m.set_wallclock(WALL + CLK / 1000);
+        n->m.loop(); lane_step(*n);
+        if (n->ch) on_lane++;
+      }
+      if (on_lane > max_on_lane) max_on_lane = on_lane;
+    }
+  }
+}
+
+bool has_update(LNode* n) {
+  return n->m.fetchState() == OtaManager::COMPLETE && n->store.staged_size() == SIM_MOTA_2K_LEN
+         && memcmp(n->store.data(), SIM_MOTA_2K, SIM_MOTA_2K_LEN) == 0;
+}
+}  // namespace
+
+// A line A - B - C: the update reaches B over a lane with A, then C over a lane with B. No firmware data
+// ever crosses the home channel, and C (which can't hear A) got it from B.
+TEST(OtaAutolane, SpreadsHopByHopOnLanes) {
+  reset({{1}, {0, 2}, {1}});
+  LNode* a = add_node(false); LNode* b = add_node(true); LNode* c = add_node(true);
+  ASSERT_TRUE(a->m.serve(SIM_MOTA_2K, SIM_MOTA_2K_LEN));
+  a->m.announce();
+  run(3600000, [&] { return has_update(b) && has_update(c) && !b->role && !c->role && !a->role; });
+  EXPECT_TRUE(has_update(b));
+  EXPECT_TRUE(has_update(c));
+  EXPECT_EQ(home_data, 0) << "firmware data went over the home channel";
+  EXPECT_GT(lane_data, 0);
+  EXPECT_EQ(a->m.lanesServed(), 1); EXPECT_EQ(b->m.lanesFetched(), 1);
+  EXPECT_EQ(b->m.lanesServed(), 1); EXPECT_EQ(c->m.lanesFetched(), 1);
+  ASSERT_EQ(c->lanes_used.size(), 1u); EXPECT_EQ(c->lanes_used[0], LANE_A.f_khz);
+  EXPECT_LE(max_on_lane, 2);
+}
+
+// A triangle: B and C both hear A (and each other) and both want the update. Only one pair is ever on a
+// lane at once; both end up with it.
+TEST(OtaAutolane, OneLaneAtATime) {
+  reset({{1, 2}, {0, 2}, {0, 1}});
+  LNode* a = add_node(false); LNode* b = add_node(true); LNode* c = add_node(true);
+  ASSERT_TRUE(a->m.serve(SIM_MOTA_2K, SIM_MOTA_2K_LEN));
+  a->m.announce();
+  run(3600000, [&] { return has_update(b) && has_update(c) && !a->role && !b->role && !c->role; });
+  EXPECT_TRUE(has_update(b));
+  EXPECT_TRUE(has_update(c));
+  EXPECT_EQ(max_on_lane, 2) << "more than one lane was active at the same time";
+  EXPECT_EQ(home_data, 0);
+  EXPECT_EQ(b->m.lanesFetched() + c->m.lanesFetched(), 2);
+}
+
+// Outside the window nobody asks for a lane (and nothing is fetched over the home channel either); once the
+// window opens the transfer happens.
+TEST(OtaAutolane, WaitsForTheTimeWindow) {
+  reset({{1}, {0}});
+  LNode* a = add_node(false); LNode* b = add_node(true);
+  a->m.set_lane_window(true, 2, 5, -8); b->m.set_lane_window(true, 2, 5, -8);
+  WALL = WALL0 + 4 * 3600;                                   // 14:00 UTC = 06:00 PST: closed
+  ASSERT_TRUE(a->m.serve(SIM_MOTA_2K, SIM_MOTA_2K_LEN));
+  a->m.announce();
+  run(600000);
+  EXPECT_EQ(b->m.alState(), OtaManager::AL_WAIT);
+  EXPECT_EQ(b->m.alLastReason(), LANE_R_WINDOW);
+  EXPECT_EQ(b->m.fetchState(), OtaManager::IDLE);
+  EXPECT_EQ(home_data + lane_data, 0);
+  EXPECT_EQ(a->m.lanesServed(), 0);
+  WALL = WALL0 - CLK / 1000;                                 // now 10:00 UTC = 02:00 PST: open
+  run(1800000, [&] { return has_update(b) && !b->role && !a->role; });
+  EXPECT_TRUE(has_update(b));
+  EXPECT_EQ(home_data, 0);
+}
+
+// The fetcher's first lane isn't on the holder's list: it's refused ("no shared lane") and the next one is
+// tried. A node never retunes to a lane its own owner didn't approve.
+TEST(OtaAutolane, TriesTheNextApprovedLane) {
+  reset({{1}, {0}});
+  LNode* a = add_node(false, true, {LANE_A});
+  LNode* b = add_node(true, true, {LANE_B, LANE_A});
+  ASSERT_TRUE(a->m.serve(SIM_MOTA_2K, SIM_MOTA_2K_LEN));
+  a->m.announce();
+  run(1800000, [&] { return has_update(b) && !b->role && !a->role; });
+  EXPECT_TRUE(has_update(b));
+  ASSERT_EQ(b->lanes_used.size(), 1u);
+  EXPECT_EQ(b->lanes_used[0], LANE_A.f_khz);
+  ASSERT_EQ(a->lanes_used.size(), 1u);
+  EXPECT_EQ(a->lanes_used[0], LANE_A.f_khz);
+}
+
+// A neighbour with autolane off answers "off": fall back to the normal home-channel fetch at once.
+TEST(OtaAutolane, FallsBackWhenNeighbourHasAutolaneOff) {
+  reset({{1}, {0}});
+  LNode* a = add_node(false, /*autolane*/ false);
+  LNode* b = add_node(true);
+  ASSERT_TRUE(a->m.serve(SIM_MOTA_2K, SIM_MOTA_2K_LEN));
+  a->m.announce();
+  run(1800000, [&] { return has_update(b); });
+  EXPECT_TRUE(has_update(b));
+  EXPECT_GT(home_data, 0);
+  EXPECT_EQ(lane_data, 0);
+  EXPECT_TRUE(a->lanes_used.empty());
+}
+
+// A neighbour that never answers lane requests at all (firmware without autolane): after several silent
+// rounds, fetch from it normally.
+TEST(OtaAutolane, FallsBackWhenNeighbourNeverAnswers) {
+  reset({{1}, {0}});
+  LNode* a = add_node(false); LNode* b = add_node(true);
+  DROP = [](const QMsg& q) { return q.to == 0 && !q.b.empty() && q.b[0] == OTA_LANE; };   // A can't hear OTA_LANE
+  ASSERT_TRUE(a->m.serve(SIM_MOTA_2K, SIM_MOTA_2K_LEN));
+  a->m.announce();
+  run(3 * 3600000, [&] { return has_update(b); });
+  EXPECT_TRUE(has_update(b));
+  EXPECT_GT(home_data, 0);
+  EXPECT_TRUE(a->lanes_used.empty());
+  EXPECT_GT(CLK, 10u * 60000u) << "fell back too early";
+}
+
+// The only holder is not a direct neighbour (its messages arrive relayed): autolane doesn't fetch from it
+// and doesn't ask it — it waits for a neighbour to get the update.
+TEST(OtaAutolane, IgnoresSourcesThatAreNotNeighbours) {
+  reset({{1}, {0}});
+  LNode* a = add_node(false); LNode* b = add_node(true);
+  HOPS[0][1] = 1; HOPS[1][0] = 1;                            // everything between them is relayed
+  ASSERT_TRUE(a->m.serve(SIM_MOTA_2K, SIM_MOTA_2K_LEN));
+  a->m.announce();
+  run(1800000);
+  EXPECT_EQ(b->m.fetchState(), OtaManager::IDLE);
+  EXPECT_EQ(b->m.alState(), OtaManager::AL_IDLE);
+  EXPECT_EQ(home_data + lane_data, 0);
+}
+
+// Overhearing another pair's handshake holds a node off; their DONE releases it.
+TEST(OtaAutolane, HoldOffUntilTheirDone) {
+  reset({{1, 2}, {0, 2}, {0, 1}});
+  LNode* a = add_node(false); LNode* b = add_node(true); LNode* c = add_node(false);
+  ASSERT_TRUE(a->m.serve(SIM_MOTA_2K, SIM_MOTA_2K_LEN));
+  a->m.announce();
+  bool saw_hold = false;
+  run(1800000, [&] { if (c->m.alHeld()) saw_hold = true; return has_update(b) && !a->role && !b->role; });
+  EXPECT_TRUE(has_update(b));
+  EXPECT_TRUE(saw_hold) << "C never held off while A and B were on their lane";
+  run(5000);
+  EXPECT_FALSE(c->m.alHeld()) << "C still holding after A and B said DONE";
+}
+
+// With autolane off nothing changes: a plain auto-fetch over the home channel, no handshake.
+TEST(OtaAutolane, OffMeansTheOldBehaviour) {
+  reset({{1}, {0}});
+  LNode* a = add_node(false, false); LNode* b = add_node(true, false);
+  ASSERT_TRUE(a->m.serve(SIM_MOTA_2K, SIM_MOTA_2K_LEN));
+  a->m.announce();
+  run(1800000, [&] { return has_update(b); });
+  EXPECT_TRUE(has_update(b));
+  EXPECT_GT(home_data, 0);
+  EXPECT_EQ(b->m.alState(), OtaManager::AL_IDLE);
+}
+
+// The lane dies part-way (the link fades for 2 minutes): the fetcher gives up on that lane, goes home WITHOUT
+// carrying on over the home channel, and finishes on a later lane, keeping the blocks it already had.
+TEST(OtaAutolane, InterruptedLaneResumesOnTheNextOne) {
+  reset({{1}, {0}});
+  LNode* a = add_node(false); LNode* b = add_node(true);
+  ASSERT_TRUE(a->m.serve(SIM_MOTA_2K, SIM_MOTA_2K_LEN));
+  a->m.announce();
+  uint32_t fade_from = 0;
+  uint32_t had_at_fade = 0;
+  DROP = [&](const QMsg& q) {
+    if (q.ch == 0) return false;                              // only the lane fades
+    if (!fade_from && b->m.blocksHave() >= 1) { fade_from = CLK; had_at_fade = b->m.blocksHave(); }
+    return fade_from && CLK - fade_from < 120000;
+  };
+  run(3600000, [&] { return has_update(b) && !a->role && !b->role; });
+  EXPECT_TRUE(has_update(b));
+  EXPECT_GT(fade_from, 0u);
+  EXPECT_GE(b->lanes_used.size(), 2u) << "should have needed a second lane";
+  EXPECT_EQ(home_data, 0) << "the fetch crawled on over the home channel";
+  EXPECT_LT(had_at_fade, b->m.blocksTotal());
+  EXPECT_EQ(b->m.lanesFetched(), 1);
+}
+
+// A star: B, C and D can each hear only A, so they can't hold each other off and all ask A at once. A serves
+// one and queues the other two; each time a lane ends A invites the next, so there is no long gap between
+// lanes (without the queue, the losers sit out a 1-4 minute random back-off).
+TEST(OtaAutolane, QueueInvitesTheNextNeighbour) {
+  reset({{1, 2, 3}, {0}, {0}, {0}});
+  LNode* a = add_node(false);
+  LNode* b = add_node(true); LNode* c = add_node(true); LNode* d = add_node(true);
+  ASSERT_TRUE(a->m.serve(SIM_MOTA_2K, SIM_MOTA_2K_LEN));
+  a->m.announce();
+  run(3600000, [&] { return has_update(b) && has_update(c) && has_update(d) && !a->role && !b->role && !c->role && !d->role; });
+  EXPECT_TRUE(has_update(b)); EXPECT_TRUE(has_update(c)); EXPECT_TRUE(has_update(d));
+  EXPECT_EQ(a->m.lanesServed(), 3);
+  EXPECT_EQ(max_on_lane, 2);
+  EXPECT_GE(invites, 2);
+  EXPECT_EQ(a->m.laneQueueLen(), 0);
+  ASSERT_EQ(a->spans.size(), 3u);
+  for (size_t i = 1; i < a->spans.size(); i++) {
+    uint32_t gap = a->spans[i].first - a->spans[i - 1].second;
+    EXPECT_LT(gap, 10000u) << "gap of " << gap / 1000 << " s between lane " << i << " and " << i + 1;
+  }
+}
