@@ -2,6 +2,9 @@
 
 #include <Arduino.h>
 #include <Mesh.h>
+#if defined(ENABLE_OTA)
+  #include <helpers/ota/OtaContext.h>
+#endif
 #include <RTClib.h>
 #include <target.h>
 
@@ -172,6 +175,16 @@ protected:
   void onPeerDataRecv(mesh::Packet* packet, uint8_t type, int sender_idx, const uint8_t* secret, uint8_t* data, size_t len) override;
   bool onPeerPathRecv(mesh::Packet* packet, int sender_idx, const uint8_t* secret, uint8_t* path, uint8_t path_len, uint8_t extra_type, uint8_t* extra, uint8_t extra_len) override;
   void onControlDataRecv(mesh::Packet* packet) override;
+  // OTA mesh-integration is centralized in mesh::Mesh (no per-example onOtaRecv / send adapter / tick).
+#if defined(ENABLE_OTA)
+  // OTA fast lane (`ota pull <id> flash F,BW,SF,CR` / `ota lane ...`): temporary retune, back to SAVED prefs.
+  bool otaCanRetune() const override { return true; }
+  bool otaRadioRetune(float freq, float bw, uint8_t sf, uint8_t cr) override {
+    radio_driver.setParams(freq, bw, sf, cr);
+    return true;
+  }
+  void otaRadioRestore() override { radio_driver.setParams(_prefs.freq, _prefs.bw, _prefs.sf, _prefs.cr); }
+#endif
 
   void sendFloodReply(mesh::Packet* packet, unsigned long delay_millis, uint8_t path_hash_size);
 

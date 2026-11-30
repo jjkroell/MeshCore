@@ -33,6 +33,32 @@ void Utils::sha256(uint8_t *hash, size_t hash_len, const uint8_t* msg, int msg_l
 #endif
 }
 
+void Utils::sha256_region(uint8_t *hash, size_t hash_len, const uint8_t* msg, size_t msg_len) {
+#ifdef USE_CC310_HW_CRYPTO
+  // The CC310 CryptoCell hashes via DMA, which cannot read the memory-mapped FLASH window — handing it a
+  // flash pointer silently yields a WRONG digest (not an error). OTA hashes flash constantly (the running
+  // image's EndF body, a staged .mota's payload + merkle blocks), so bounce the data through RAM in chunks
+  // and feed the incremental API. Use this instead of sha256() whenever the source may not be in RAM.
+  static CRYS_HASHUserContext_t ctx;
+  static CRYS_HASH_Result_t result;
+  uint8_t buf[256];
+  CRYS_HASH_Init(&ctx, CRYS_HASH_SHA256_mode);
+  while (msg_len > 0) {
+    size_t n = msg_len < sizeof(buf) ? msg_len : sizeof(buf);
+    memcpy(buf, msg, n);                       // flash -> RAM (DMA-reachable)
+    CRYS_HASH_Update(&ctx, buf, n);
+    msg += n; msg_len -= n;
+  }
+  CRYS_HASH_Finish(&ctx, result);
+  memcpy(hash, result, hash_len);
+#else
+  // Software SHA-256 reads through the CPU, which maps flash fine — no bounce needed.
+  SHA256 sha;
+  sha.update(msg, msg_len);
+  sha.finalize(hash, hash_len);
+#endif
+}
+
 void Utils::sha256(uint8_t *hash, size_t hash_len, const uint8_t* frag1, int frag1_len, const uint8_t* frag2, int frag2_len) {
 #ifdef USE_CC310_HW_CRYPTO
   static CRYS_HASHUserContext_t ctx;

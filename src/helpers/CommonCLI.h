@@ -73,6 +73,22 @@ public:
   uint8_t cad_enabled = 0;      // hardware Channel Activity Detection before TX (boolean)
   uint8_t extra_sf[4];
 
+  // OTA config (persisted; synced to OtaContext on load, written on change). 0 = conservative defaults.
+  uint8_t ota_autofetch = 0;        // OtaManager AUTOFETCH_* (0=off, 1=any-compatible, 2=signed-only)
+  uint8_t ota_autoinstall = 0;      // OtaContext AUTOINSTALL_* (0=off, 1=trusted-only)
+  uint8_t ota_signer_count = 0;     // # of allowlisted signer pubkeys below
+  uint8_t ota_signers[4][32];       // trusted Ed25519 signer pubkeys (== MAX_OTA_SIGNERS)
+  uint16_t ota_checkpoint_blocks = 0; // resume checkpoint cadence (blocks); 0=never. Default 4 (runtime-tunable)
+  uint16_t ota_advert_interval = 0;   // OTA beacon re-advertise cadence (mins); 0=off. Default 1440 (24h, tunable)
+  uint8_t ota_max_hops = 0;           // OTA flood reach in hops; 0=direct only. Default 3 (runtime-tunable)
+  // automatic fast lane (all zero = off, no lanes, no window)
+  uint8_t ota_autolane = 0;           // 1 = negotiate lanes with neighbours for auto-fetched updates
+  uint8_t ota_lane_count = 0;         // approved lanes below (<= OTA_MAX_LANES)
+  uint8_t ota_lanes[30];              // 3 x packed LaneSpec (10 B: f_khz u32, bw10 u16, sf, cr, mins u16)
+  uint8_t ota_win_on = 0;             // 1 = auto lanes only inside the window below
+  uint8_t ota_win_start = 0, ota_win_end = 0;   // local hours [start, end)
+  int8_t  ota_win_utc = 0;            // local = UTC + this (hours)
+
 private:
   class RadioPrefs : public CommonRadioPrefs {
     NodePrefs* _parent;
@@ -204,6 +220,36 @@ private:
   RoomPrefs room;
 
   DynamicConfigSerializer custom;
+  class OtaPrefs : public ConfigSerializer {
+    NodePrefs* _parent;
+  protected:
+    void structure() override {
+      def("autofetch", _parent->ota_autofetch);
+      def("autoinstall", _parent->ota_autoinstall);
+      def("n_signers", _parent->ota_signer_count);
+      // ⚠ Key names must be letters/underscore ONLY — ConfigSerializer's is_key_char() rejects DIGITS,
+      // and the writer does not validate, so a key like "s0" is written but fails to parse on read,
+      // aborting the rest of the object. Hence sa/sb/sc/sd rather than s0..s3.
+      def("sa", _parent->ota_signers[0], sizeof(_parent->ota_signers[0]));
+      def("sb", _parent->ota_signers[1], sizeof(_parent->ota_signers[1]));
+      def("sc", _parent->ota_signers[2], sizeof(_parent->ota_signers[2]));
+      def("sd", _parent->ota_signers[3], sizeof(_parent->ota_signers[3]));
+      def("ckpt", _parent->ota_checkpoint_blocks);
+      def("adv_int", _parent->ota_advert_interval);
+      def("max_hops", _parent->ota_max_hops);
+      def("autolane", _parent->ota_autolane);
+      def("n_lanes", _parent->ota_lane_count);
+      def("lanes", _parent->ota_lanes, sizeof(_parent->ota_lanes));
+      def("win_on", _parent->ota_win_on);
+      def("win_start", _parent->ota_win_start);
+      def("win_end", _parent->ota_win_end);
+      def("win_utc", _parent->ota_win_utc);
+    }
+  public:
+    OtaPrefs(NodePrefs* parent) : _parent(parent) { }
+  };
+  OtaPrefs ota;
+
 
 protected:
   void structure() override {
@@ -222,15 +268,18 @@ protected:
     def("room", room);
     def("power", power);
     def("custom", custom);
+    def("ota", ota);
   }
 
 public:
-  NodePrefs() : ConfigSerializer(), bridge(this), gps(this), radio(this), power(this), repeat(this), room(this), custom(&radio) {
+  NodePrefs() : ConfigSerializer(), bridge(this), gps(this), radio(this), power(this), repeat(this), room(this), custom(&radio), ota(this) {
     node_name[0] = 0;
     password[0] = 0;
     guest_password[0] = 0;
     bridge_secret[0] = 0;
     owner_info[0] = 0;
+    memset(ota_signers, 0, sizeof(ota_signers));
+    memset(ota_lanes, 0, sizeof(ota_lanes));
   }
 
   CommonRadioPrefs* getRadioPrefs() { return &radio; }
@@ -308,6 +357,9 @@ class CommonCLI {
   mesh::RTCClock* getRTCClock() { return _rtc; }
   void savePrefs();
   void loadPrefsInt(FILESYSTEM* _fs, const char* filename);
+#if defined(ENABLE_OTA)
+  void syncOtaConfigFromPrefs();   // persisted OTA policy + signer allowlist -> running OtaContext
+#endif
 
   void handleRegionCmd(char* command, char* reply);
   void handleGetCmd(uint32_t sender_timestamp, char* command, char* reply);

@@ -83,6 +83,27 @@ void Dispatcher::loop() {
     _err_flags |= ERR_EVENT_STARTRX_TIMEOUT;
   }
 
+  if (raw_outbound) {  // a raw frame is on air: same budget accounting as a packet, nothing to release
+    if (_radio->isSendComplete() || millisHasNowPassed(outbound_expiry)) {
+      long t = _ms->getMillis() - outbound_start;
+      total_air_time += t;
+      updateTxBudget();
+      tx_budget_ms = ((unsigned long)t > tx_budget_ms) ? 0 : tx_budget_ms - t;
+      if (tx_budget_ms < MIN_TX_BUDGET_RESERVE_MS) {
+        float duty_cycle = 1.0f / (1.0f + getAirtimeBudgetFactor());
+        unsigned long needed = MIN_TX_BUDGET_RESERVE_MS - tx_budget_ms;
+        next_tx_time = futureMillis((unsigned long)(needed / duty_cycle));
+      } else {
+        next_tx_time = _ms->getMillis();
+      }
+      _radio->onSendFinished();
+      raw_outbound = false;
+      next_agc_reset_time = futureMillis(getAGCResetInterval());
+    } else {
+      return;  // can't do any more radio activity until the send completes or times out
+    }
+  }
+
   if (outbound) {  // waiting for outbound send to be completed
     if (_radio->isSendComplete()) {
       long t = _ms->getMillis() - outbound_start;
@@ -195,6 +216,10 @@ void Dispatcher::checkRecv() {
   {
     uint8_t raw[MAX_TRANS_UNIT+1];
     int len = _radio->recvRaw(raw, MAX_TRANS_UNIT);
+    if (len > 0 && onRecvRaw(raw, len)) {
+      rx_air_time += _radio->getEstAirtimeFor(len);
+      len = 0;   // consumed as a raw (non-packet) frame
+    }
     if (len > 0) {
       logRxRaw(_radio->getLastSNR(), _radio->getLastRSSI(), raw, len);
 
@@ -273,7 +298,8 @@ void Dispatcher::processRecvPacket(Packet* pkt) {
 }
 
 void Dispatcher::checkSend() {
-  if (_mgr->getOutboundCount(_ms->getMillis()) == 0) return;
+  const bool pkt_due = _mgr->getOutboundCount(_ms->getMillis()) != 0;
+  if (!pkt_due && !hasRawOutbound()) return;
   
   updateTxBudget();
   
@@ -303,6 +329,21 @@ void Dispatcher::checkSend() {
     }
   }
   cad_busy_start = 0;  // reset busy state
+
+  if (!pkt_due) {   // only raw frames are waiting (they never pre-empt a due packet)
+    uint8_t raw[MAX_TRANS_UNIT];
+    int len = takeRawOutbound(raw, MAX_TRANS_UNIT);
+    if (len <= 0 || len > MAX_TRANS_UNIT) return;
+    uint32_t max_airtime = _radio->getEstAirtimeFor(len)*3/2;
+    outbound_start = _ms->getMillis();
+    if (!_radio->startSendRaw(raw, len)) {
+      MESH_DEBUG_PRINTLN("%s Dispatcher::checkSend(): ERROR: raw send start failed!", getLogDateTime());
+      return;
+    }
+    outbound_expiry = futureMillis(max_airtime);
+    raw_outbound = true;
+    return;
+  }
 
   outbound = _mgr->getNextOutbound(_ms->getMillis());
   if (outbound) {
