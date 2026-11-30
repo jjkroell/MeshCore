@@ -129,6 +129,13 @@ typedef bool (*ServeReadFn)(void* ctx, uint32_t off, uint8_t* buf, uint32_t len)
 #ifndef OTA_AL_QUEUE_TTL_MS
 #define OTA_AL_QUEUE_TTL_MS 1800000UL  // forget a waiting neighbour after 30 min
 #endif
+#ifndef OTA_AL_OFF_WAIT_MS
+#define OTA_AL_OFF_WAIT_MS 600000UL    // the source can't do lanes (autolane off, no shared lane, never answers):
+                                       // wait this long for a neighbour that can before fetching on the home channel
+#endif
+#ifndef OTA_AL_BAD
+#define OTA_AL_BAD 4                   // sources remembered as "no lane" for the update being negotiated
+#endif
 #ifndef OTA_AL_INVITE_MS
 #define OTA_AL_INVITE_MS 20000UL       // invited neighbour didn't ASK within this -> invite the next one
 #endif
@@ -418,6 +425,9 @@ private:
   void alTick();                                    // timeouts + retries (from loop)
   void alWait(uint32_t ms, uint8_t reason);         // back off, then alTry again
   void alFallback();                                // neighbour can't do lanes: normal home-channel fetch
+  bool alBad(const uint8_t* mid, const uint8_t* peer) const;   // this source said it can't do a lane for mid
+  void alMarkBad();                                 // ...the one we're negotiating with (_al_peer for _al_mid)
+  bool alSwitchToAlt();                             // another direct neighbour offers _al_mid: ask it instead
   void alReset() { _al_state = AL_IDLE; _al_tries = 0; _al_rounds = 0; _al_spec = 0; }
   void sendLane(uint8_t kind, const uint8_t* to, const uint8_t* mid, const LaneSpec& l, uint8_t reason);
   bool sourceDirect(const uint8_t* seeder) const;   // heard this source's own beacon/catalog at 0 hops
@@ -582,7 +592,12 @@ private:
   LaneSpec   _al_serve_lane = {0, 0, 0, 0, 0};
   uint32_t   _al_served_ms = 0;
   uint16_t   _al_n_served = 0, _al_n_fetched = 0;
-  uint8_t    _nolane_mid[4] = {0}, _nolane_peer[4] = {0};   // this neighbour can't do lanes: fetch normally
+  uint8_t    _al_alt[4] = {0};                   // another direct source of _al_mid heard while negotiating
+  bool       _al_alt_set = false;
+  uint8_t    _al_bad_mid[4] = {0};               // sources that can't do a lane for this update (per source,
+  uint8_t    _al_bad[OTA_AL_BAD][4] = {{0}};     //  not per update: a desk radio saying "off" must not stop
+  uint8_t    _al_n_bad = 0;                      //  us taking a lane from a repeater that has it too)
+  uint8_t    _nolane_mid[4] = {0}, _nolane_peer[4] = {0};   // gave up on lanes for this update: fetch normally
   bool       _nolane_set = false;
   struct QEntry { uint8_t peer[4]; uint8_t mid[4]; LaneSpec lane; uint32_t at; };
   QEntry     _q[OTA_AL_QUEUE];                   // serve side: neighbours waiting for their turn (FIFO)
