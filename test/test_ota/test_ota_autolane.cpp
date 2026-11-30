@@ -393,3 +393,40 @@ TEST(OtaAutolane, QueueInvitesTheNextNeighbour) {
     EXPECT_LT(gap, 10000u) << "gap of " << gap / 1000 << " s between lane " << i << " and " << i + 1;
   }
 }
+
+// The bench setup of 2026-11-28: desk radio D (autolane off) serves; repeater A pulls it by hand; repeater B
+// (autolane on) hears D's beacon first. D answers B's lane request with "autolane off". B must not fall back
+// to a slow home-channel fetch from D, nor keep waiting on D: once A has the update and beacons, B takes it
+// from A over a lane.
+TEST(OtaAutolane, DeskRadioSaysOffSoTakeItFromTheRepeaterThatHasIt) {
+  reset({{1, 2}, {0, 2}, {0, 1}});
+  LNode* d = add_node(false, /*autolane*/ false);
+  LNode* a = add_node(true); LNode* b = add_node(true);
+  a->m.want(SIM_TARGET_ID);                                  // A: `ota pull` by hand (no lane negotiation)
+  ASSERT_TRUE(d->m.serve(SIM_MOTA_2K, SIM_MOTA_2K_LEN));
+  d->m.announce();
+  run(3600000, [&] { return has_update(a) && has_update(b) && !a->role && !b->role; });
+  EXPECT_TRUE(has_update(a));
+  EXPECT_TRUE(has_update(b));
+  EXPECT_EQ(b->m.lanesFetched(), 1) << "B didn't get it over a lane";
+  EXPECT_EQ(a->m.lanesServed(), 1) << "B didn't get it from A";
+  EXPECT_TRUE(d->lanes_used.empty());
+  EXPECT_LT(CLK, (uint32_t)OTA_AL_OFF_WAIT_MS) << "B sat out the whole no-lane wait instead of switching to A";
+}
+
+// Same, but the desk radio can't hear B at all while it's away on its own lane with A (here: it never hears
+// lane requests). B's asks go unanswered; when A has the update B must switch to A instead of backing off
+// and asking the desk radio again.
+TEST(OtaAutolane, SourceAwayOnALaneSoTakeItFromTheRepeaterThatHasIt) {
+  reset({{1, 2}, {0, 2}, {0, 1}});
+  LNode* d = add_node(false); LNode* a = add_node(true); LNode* b = add_node(true);
+  DROP = [](const QMsg& q) { return q.to == 0 && !q.b.empty() && q.b[0] == OTA_LANE; };   // D deaf to lane talk
+  a->m.want(SIM_TARGET_ID);
+  ASSERT_TRUE(d->m.serve(SIM_MOTA_2K, SIM_MOTA_2K_LEN));
+  d->m.announce();
+  run(3600000, [&] { return has_update(a) && has_update(b) && !a->role && !b->role; });
+  EXPECT_TRUE(has_update(b));
+  EXPECT_EQ(b->m.lanesFetched(), 1);
+  EXPECT_EQ(a->m.lanesServed(), 1);
+  EXPECT_LT(CLK, 5u * 60000u) << "B kept waiting on the silent source";
+}
