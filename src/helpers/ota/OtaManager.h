@@ -368,6 +368,9 @@ public:
   uint32_t alNextInMs() const { return (_al_state == AL_WAIT || _al_state == AL_ASKING) && (int32_t)(_al_next - _now_ms) > 0 ? _al_next - _now_ms : 0; }
   bool alServing() const { return _al_serving; }
   bool alHeld() const { return _hold_until && (int32_t)(_hold_until - _now_ms) > 0; }
+  // A radio of the pair we're holding off for was heard on the home channel (beacon, catalog, query): their
+  // lane is over even if both DONEs were lost (they go home and send DONE at the same instant — they collide).
+  void heardHome(const uint8_t* id);
   uint32_t alHoldLeftMs() const { return alHeld() ? _hold_until - _now_ms : 0; }
   uint32_t lastLaneServedMs() const { return _al_served_ms; }   // last time this node served on an auto lane
   uint16_t lanesServed() const { return _al_n_served; }

@@ -544,3 +544,18 @@ TEST(OtaAutolane, CarryChainStopsAfterThree) {
   EXPECT_FALSE(has_update(c));
   EXPECT_EQ(home_data, 0);
 }
+
+// Both DONEs lost (fetcher and server go home and send DONE at the same instant): the held neighbour lets go
+// as soon as it hears either of them on the home channel (the fetcher's beacon once it has the update).
+TEST(OtaAutolane, HoldEndsWhenThePairIsHeardHome) {
+  reset({{1, 2}, {0, 2}, {0, 1}});
+  LNode* a = add_node(false); LNode* b = add_node(true); LNode* c = add_node(false);
+  DROP = [](const QMsg& q) { return q.to == 2 && q.b.size() > 1 && q.b[0] == OTA_LANE && q.b[1] == LANE_DONE; };
+  ASSERT_TRUE(a->m.serve(SIM_MOTA_2K, SIM_MOTA_2K_LEN));
+  a->m.announce();
+  bool saw_hold = false;
+  run(1800000, [&] { if (c->m.alHeld()) saw_hold = true; return has_update(b) && !a->role && !b->role; });
+  ASSERT_TRUE(saw_hold);
+  run(20000);   // B beacons ~5 s after completing
+  EXPECT_FALSE(c->m.alHeld()) << "C still holding though B is back home";
+}
