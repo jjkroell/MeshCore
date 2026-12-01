@@ -860,6 +860,7 @@ void OtaManager::startFetch(const uint8_t* mid, uint32_t target, bool validate) 
   // A validate pull is a FRESH seed capture, not a resume: the store already holds the seed's payload (not a
   // real partial), so never adopt it via resumeStaged — always re-begin and run the manifest→leaves→diff.
   if (!validate && resumeStaged(mid)) return;    // (non-validate) resume a partial container left in flash
+  if (!_have_desired_mid && !_desired_target && skipped(mid)) return;   // resumeStaged found it can't be used here
   memcpy(_fid, mid, 4);
   seedBlockRng();                                // per-node block-pick/jitter sequence (distinct per node)
   _fstate = WANT_MANIFEST; _stall_reqs = 0; _fail_why = FAIL_NONE;
@@ -1033,7 +1034,17 @@ bool OtaManager::resumeStaged(const uint8_t* want_mid) {
   MotaManifest m;
   if (!_fetch->read(8, mbuf, mread) || !mota_parse_manifest(mbuf, mread, m)) return false;
   if (want_mid && memcmp(m.merkle_root, want_mid, 4) != 0) return false;   // a different fw is staged
-  if (!codecOk(m.codec_id)) return false;
+  bool foreign = m.target_id != _target;
+  if (!foreign && !codecOk(m.codec_id)) return false;
+  if (foreign && !_carry) return false;
+  // A delta for our board built on another base can never be installed here — most often the update we
+  // ALREADY installed (its container stays in flash after the install). Never adopt or re-serve it: erase
+  // it and don't fetch it again.
+  if (!foreign && !m.is_full() && _self_base_set && m.base_hash && memcmp(m.base_hash, _self_base, 8) != 0) {
+    skip(m.merkle_root);
+    _fetch->discard();
+    return false;
+  }
   uint32_t mfl = (uint32_t)(m.approval - m.manifest_start) + 4;            // manifest-minus-leaves length
   uint32_t bs = m.block_size();
   if (bs == 0 || bs > OTA_MAX_BLOCK) return false;
