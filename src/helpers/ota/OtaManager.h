@@ -373,6 +373,19 @@ public:
   void set_direct_sender(OtaSend fn) { _send_direct = fn; }
   // Fetch side: ask servers for direct frames (set while this node is on a fast lane). Changing it drops the
   // in-flight block's partial reassembly, because the slice size changes.
+  // Lane-only transfers (the firmware turns this on in Mesh::begin): fetch traffic (manifest, leaves, blocks,
+  // proofs) is sent and answered ONLY while this node is on a lane (manual `ota lane`/`ota pull … flash F,BW,…`
+  // or autolane). Nothing is ever transferred over the home channel; discovery (beacons, catalogs) and the
+  // lane handshake still use it. Off by default so the host tests can exercise the plain protocol.
+  void set_lane_only(bool on) { _lane_only = on; }
+  bool lane_only() const { return _lane_only; }
+  void set_on_lane(bool on) { _on_lane = on; }
+  bool offLaneBlocked() const { return _lane_only && !_on_lane; }
+  // The lane this node fetched on is over: in lane-only mode an unfinished fetch stops here (the staged part
+  // is kept and resumes on the next lane) instead of carrying on over the home channel.
+  void lane_fetch_over() {
+    if (_lane_only && (_fstate == FETCHING || _fstate == WANT_MANIFEST || _fstate == WANT_LEAVES)) reset_session();
+  }
   void set_direct(bool on) { if (on != _direct) { _direct = on; _direct_fell_back = false; clearReassembly(); } }
   bool direct() const { return _direct; }
   bool directFellBack() const { return _direct_fell_back; }   // server answered with mesh fragments instead
@@ -479,6 +492,8 @@ private:
   OtaSend  _send_direct = nullptr;   // direct-frame sender (fast lane); nullptr = unsupported
   void*    _ctx = nullptr;
   bool     _direct = false;          // fetch: request direct frames (see set_direct)
+  bool     _lane_only = false;       // see set_lane_only
+  bool     _on_lane = false;         // this node is on a lane right now (Mesh sets it)
   bool     _direct_fell_back = false;
   // Block buffer for the serve paths (handleReq) and the warm-start diff. Kept off the stack: a 2 KB block
   // on the nRF52's 4 KB loop-task stack would leave too little headroom.

@@ -95,6 +95,7 @@ void Mesh::begin() {
   _next_ota_announce = futureMillis(OTA_ANNOUNCE_BOOT_MS);    // advertise our own fw shortly after boot
   ota::ota_ctx().lane_supported = otaCanRetune();
   ota::ota_ctx().manager.set_direct_sender(Mesh::otaSendDirectAdapter);   // same ctx (this) as the mesh sender
+  ota::ota_ctx().manager.set_lane_only(true);   // transfers ONLY on a lane (manual or autolane), never the home channel
   ota::ota_ctx().manager.set_lane_starter(Mesh::otaLaneStartAdapter);     // autolane (off unless configured)
   ota::ota_ctx().sign_fn = Mesh::otaSignAdapter;                          // `ota sign` (USB only, manifests only)
   ota::ota_ctx().sign_ctx = this;
@@ -139,6 +140,8 @@ void Mesh::otaLaneEnd(uint8_t why) {
   L.on_air = false;
   L.pull_pending = false;
   L.autolane = false;
+  oc.manager.set_on_lane(false);
+  if (role == ota::OtaContext::Lane::FETCH) oc.manager.lane_fetch_over();   // lane-only: unfinished -> stop, resume next lane
   _next_ota_tick = futureMillis(3000);
   if (was_auto) {   // radio is home: tell the manager (it sends DONE so neighbours stop holding off)
     oc.manager.set_clock(_ms->getMillis());
@@ -202,6 +205,7 @@ void Mesh::otaLaneStep() {
     L.saved_hops = oc.manager.max_hops();
     oc.manager.set_max_hops(0);                         // direct only while on the lane (see OtaContext::Lane)
     L.direct_rx = 0;
+    oc.manager.set_on_lane(true);                       // lane-only: transfers may run now
     if (L.role == LN::FETCH) oc.manager.set_direct(true);   // ask for 244-byte direct frames, not 160 B packets
     MESH_DEBUG_PRINTLN("OTA lane: on %.3f/%.1f/SF%u/CR%u for %u min", L.freq, L.bw, L.sf, L.cr, L.mins);
     if (L.pull_pending) {                               // target: the pull starts ON the lane
