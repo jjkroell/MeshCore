@@ -130,6 +130,12 @@ typedef bool (*ServeReadFn)(void* ctx, uint32_t off, uint8_t* buf, uint32_t len)
 #define OTA_AL_QUEUE_TTL_MS 1800000UL  // forget a waiting neighbour after 30 min
 #endif
 #ifndef OTA_AL_OFF_WAIT_MS
+#ifndef OTA_RECHECK_MS
+#define OTA_RECHECK_MS 60000UL                 // idle: re-check cached catalog rows this often
+#endif
+#ifndef OTA_RECHECK_MAX_AGE_MS
+#define OTA_RECHECK_MAX_AGE_MS (60UL * 60UL * 1000UL)   // ... only rows heard within the last hour
+#endif
 #ifndef OTA_CARRY_MAX
 #define OTA_CARRY_MAX 3                  // carry: at most this many radios of OTHER hardware in a row hold one update
 #endif
@@ -371,6 +377,22 @@ public:
   // A radio of the pair we're holding off for was heard on the home channel (beacon, catalog, query): their
   // lane is over even if both DONEs were lost (they go home and send DONE at the same instant — they collide).
   void heardHome(const uint8_t* id);
+  // Catalog rows are judged when they arrive; one heard while we were busy, holding something or not
+  // interested would never be looked at again (the source's beacon only re-triggers a query when its set
+  // changes). While idle, re-check the cached rows from direct neighbours now and then (no radio traffic
+  // unless one is wanted).
+  void reconsiderCatalog();
+  // The running image's base hash (EndF body hash, first 8 bytes): an auto-fetched delta for our own board
+  // built on a different base is dropped at its manifest, before any block moves, and never tried again.
+  void set_self_base(const uint8_t* h8) { memcpy(_self_base, h8, 8); _self_base_set = true; }
+  bool skipped(const uint8_t* mid) const {
+    for (uint8_t i = 0; i < OTA_SKIP_N; i++) if (_skip_used[i] && memcmp(_skip[i], mid, 4) == 0) return true;
+    return false;
+  }
+  void skip(const uint8_t* mid) {
+    if (skipped(mid)) return;
+    memcpy(_skip[_skip_next], mid, 4); _skip_used[_skip_next] = true; _skip_next = (uint8_t)((_skip_next + 1) % OTA_SKIP_N);
+  }
   uint32_t alHoldLeftMs() const { return alHeld() ? _hold_until - _now_ms : 0; }
   uint32_t lastLaneServedMs() const { return _al_served_ms; }   // last time this node served on an auto lane
   uint16_t lanesServed() const { return _al_n_served; }
@@ -529,6 +551,13 @@ private:
   uint8_t  _cand_depth = 0;
   uint32_t _carry_touch = 0;         // when the carried copy arrived / was last asked for
   uint16_t _carry_dropped = 0;       // carried copies erased after their hold
+  uint32_t _recheck_at = 0;          // next reconsiderCatalog()
+  static const uint8_t OTA_SKIP_N = 6;
+  uint8_t  _skip[OTA_SKIP_N][4] = {{0}};   // updates not to auto-fetch again (wrong base; carried + erased)
+  bool     _skip_used[OTA_SKIP_N] = {false};
+  uint8_t  _skip_next = 0;
+  uint8_t  _self_base[8] = {0};
+  bool     _self_base_set = false;
   bool     _on_lane = false;         // this node is on a lane right now (Mesh sets it)
   bool     _direct_fell_back = false;
   // Block buffer for the serve paths (handleReq) and the warm-start diff. Kept off the stack: a 2 KB block
