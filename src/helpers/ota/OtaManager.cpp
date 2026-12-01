@@ -252,6 +252,7 @@ void OtaManager::handleQuery(const uint8_t* m, uint16_t n) {
 }
 
 void OtaManager::handleGetManifest(const uint8_t* m, uint16_t n) {
+  if (offLaneBlocked()) return;   // lane-only: serve transfers on a lane only
   GetManifestMsg gm;
   if (!decode_get_manifest(m, n, gm)) return;
   ServeView* v = resolve(gm.manifest_id);
@@ -279,6 +280,7 @@ void OtaManager::handleGetManifest(const uint8_t* m, uint16_t n) {
 // fragments set in want_mask are emitted, so a want_mask retry re-sends just the holes — never a full burst
 // (same anti-deadlock rationale as OTA_MANIFEST). This is the only leaf-diff piece that runs on every node.
 void OtaManager::handleGetLeaves(const uint8_t* m, uint16_t n) {
+  if (offLaneBlocked()) return;
   GetLeavesMsg gl;
   if (!decode_get_leaves(m, n, gl)) return;
   ServeView* v = resolve(gl.manifest_id);
@@ -341,6 +343,7 @@ void OtaManager::noteOverheardData(const uint8_t* m, uint16_t n) {
 }
 
 void OtaManager::handleReq(const uint8_t* m, uint16_t n) {
+  if (offLaneBlocked()) return;
   ReqMsg rq;
   if (!decode_req(m, n, rq)) return;
   uint32_t idx = rq.block_idx;
@@ -372,6 +375,7 @@ void OtaManager::handleReq(const uint8_t* m, uint16_t n) {
 }
 
 void OtaManager::handleReqProof(const uint8_t* m, uint16_t n) {
+  if (offLaneBlocked()) return;
   ReqProofMsg rp;
   if (!decode_req_proof(m, n, rp)) return;
   ServeView* v = resolve(rp.manifest_id);
@@ -531,8 +535,13 @@ bool OtaManager::sourceDirect(const uint8_t* seeder) const {
 // stays silent (at once if we're only sitting out a back-off).
 void OtaManager::considerFetch(const uint8_t* mid, uint32_t target, const uint8_t* src, bool src_direct) {
   bool manual = _have_desired_mid || _desired_target;
-  if (manual || !autolaneActive()) { startFetch(mid, target); return; }
-  if (_nolane_set && memcmp(_nolane_mid, mid, 4) == 0) { startFetch(mid, target); return; }   // gave up on lanes
+  if (_lane_only) {
+    if (!autolaneActive()) return;   // lane-only: no autolane -> only a manual lane pull fetches (CLI/remote admin)
+    // manual wants go through the lane handshake too; there is no "gave up on lanes" home-channel fallback
+  } else {
+    if (manual || !autolaneActive()) { startFetch(mid, target); return; }
+    if (_nolane_set && memcmp(_nolane_mid, mid, 4) == 0) { startFetch(mid, target); return; }   // gave up on lanes
+  }
   if (!src_direct) return;
   if (alBad(mid, src)) {                           // this source can't do a lane: wait a while for one that can
     if (_al_state == AL_IDLE) {
@@ -602,6 +611,12 @@ void OtaManager::alTry() {
 // The neighbour can't (or won't ever) do a lane for this update: fetch it the normal way.
 void OtaManager::alFallback() {
   if (_fstate == COMPLETE && memcmp(_fid, _al_mid, 4) == 0) { alReset(); _al_reason = LANE_R_NONE; return; }   // already have it
+  if (_lane_only) {   // never fall back to the home channel: forget who said no and ask again after the wait
+    if (memcmp(_al_bad_mid, _al_mid, 4) == 0) _al_n_bad = 0;
+    _al_tries = 0; _al_rounds = 0; _al_spec = 0;
+    alWait(OTA_AL_OFF_WAIT_MS, LANE_R_OFF);
+    return;
+  }
   memcpy(_nolane_mid, _al_mid, 4); memcpy(_nolane_peer, _al_peer, 4); _nolane_set = true;
   uint8_t mid[4]; memcpy(mid, _al_mid, 4);
   uint32_t target = _al_target;
@@ -785,6 +800,7 @@ void OtaManager::on_lane_end(uint8_t role, bool fetch_complete) {
 // Begin (or resume) fetching a chosen mid: try a staged-partial resume first, else request the manifest.
 void OtaManager::startFetch(const uint8_t* mid, uint32_t target, bool validate) {
   (void)target;
+  if (offLaneBlocked()) return;                  // lane-only: transfers start on a lane, never the home channel
   if (!_fetch || _fstate == FETCHING || _fstate == WANT_MANIFEST || _fstate == WANT_LEAVES || _fstate == PAUSED) return;
   _validate = validate;                          // motatool folder-capture warm-start (seed leaf-diff)
   // A validate pull is a FRESH seed capture, not a resume: the store already holds the seed's payload (not a
@@ -1076,6 +1092,7 @@ void OtaManager::handleProof(const uint8_t* m, uint16_t n) {
 }
 
 void OtaManager::requestMissing() {
+  if (offLaneBlocked()) return;
   if (_fstate != FETCHING) return;
   // Per-block serial flow (split data/proof). If the current block's data is fully reassembled and we
   // are waiting on its proof, (re)send the proof request rather than re-fetching the data — this also
@@ -1163,6 +1180,7 @@ void OtaManager::loop() {
     _pq_active = false;
     sendQuery(_pq_seeder, _pq_digest, 0);    // unfiltered: one broadcast HAVE serves everyone
   }
+  if (offLaneBlocked()) return;              // lane-only: no fetch traffic off the lane (Mesh ends such fetches)
   if (_fstate == WANT_MANIFEST) {
     // Retry GET_MANIFEST ONLY when a tick passed with no new fragment — re-bursting every tick would congest
     // the link and burn the retry cap while fragments are still arriving (mirrors FETCHING + WANT_LEAVES).

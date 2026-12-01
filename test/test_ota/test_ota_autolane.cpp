@@ -126,6 +126,7 @@ void lane_step(LNode& n) {
     n.ch = n.pend.f_khz; n.on_at = CLK; n.last_rx = CLK; n.heard = false;
     n.lanes_used.push_back(n.ch);
     n.spans.push_back({CLK, 0});
+    n.m.set_on_lane(true);
     if (n.role == OtaManager::LANE_ROLE_FETCH) { n.m.set_direct(true); n.m.set_clock(CLK); n.m.fetchNow(n.pmid, n.ptarget); }
   }
   if (n.role) {
@@ -143,6 +144,8 @@ void lane_step(LNode& n) {
       int r = n.role; n.role = 0; n.ch = 0; n.bye = false;
       if (!n.spans.empty()) n.spans.back().second = CLK;
       n.m.set_direct(false); n.m.set_clock(CLK);
+      n.m.set_on_lane(false);
+      if (r == OtaManager::LANE_ROLE_FETCH) n.m.lane_fetch_over();
       n.m.on_lane_end((uint8_t)r, n.m.fetchState() == OtaManager::COMPLETE);
     }
   }
@@ -429,4 +432,50 @@ TEST(OtaAutolane, SourceAwayOnALaneSoTakeItFromTheRepeaterThatHasIt) {
   EXPECT_EQ(b->m.lanesFetched(), 1);
   EXPECT_EQ(a->m.lanesServed(), 1);
   EXPECT_LT(CLK, 5u * 60000u) << "B kept waiting on the silent source";
+}
+
+// ---- Lane-only (what the firmware runs): no transfer ever crosses the home channel ----
+
+// Source has autolane off: the fetcher keeps waiting and asking; it never falls back to the home channel.
+// Once the source turns autolane on, the update goes over a lane.
+TEST(OtaAutolane, LaneOnlyNeverFallsBackToHome) {
+  reset({{1}, {0}});
+  LNode* a = add_node(false, /*autolane*/ false);
+  LNode* b = add_node(true);
+  a->m.set_lane_only(true); b->m.set_lane_only(true);
+  ASSERT_TRUE(a->m.serve(SIM_MOTA_2K, SIM_MOTA_2K_LEN));
+  a->m.announce();
+  run(2 * 3600000, [&] { return has_update(b); });
+  EXPECT_FALSE(has_update(b));
+  EXPECT_EQ(home_data + lane_data, 0) << "firmware data moved without a lane";
+  a->m.set_autolane(true);
+  a->m.announce();
+  run(2 * 3600000, [&] { return has_update(b); });
+  EXPECT_TRUE(has_update(b));
+  EXPECT_EQ(home_data, 0);
+  EXPECT_GT(lane_data, 0);
+}
+
+// Neither side has autolane: nothing moves at all (a manual lane pull is the only way).
+TEST(OtaAutolane, LaneOnlyWithoutAutolaneMovesNothing) {
+  reset({{1}, {0}});
+  LNode* a = add_node(false, false); LNode* b = add_node(true, false);
+  a->m.set_lane_only(true); b->m.set_lane_only(true);
+  ASSERT_TRUE(a->m.serve(SIM_MOTA_2K, SIM_MOTA_2K_LEN));
+  a->m.announce();
+  run(1800000);
+  EXPECT_EQ(b->m.fetchState(), OtaManager::IDLE);
+  EXPECT_EQ(home_data + lane_data, 0);
+}
+
+// A lane-only server off its lane ignores block requests from a (non-lane-only) fetcher on the home channel.
+TEST(OtaAutolane, LaneOnlyServerIgnoresHomeChannelRequests) {
+  reset({{1}, {0}});
+  LNode* a = add_node(false, false); LNode* b = add_node(true, false);
+  a->m.set_lane_only(true);
+  ASSERT_TRUE(a->m.serve(SIM_MOTA_2K, SIM_MOTA_2K_LEN));
+  a->m.announce();
+  run(1800000);
+  EXPECT_FALSE(has_update(b));
+  EXPECT_EQ(home_data, 0);
 }
