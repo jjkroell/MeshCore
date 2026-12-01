@@ -134,6 +134,9 @@ class Dispatcher {
   void updateTxBudget();
 
 protected:
+  // A packet/frame is on air right now. It has already left the outbound queue, so getOutboundTotal()==0
+  // does NOT mean "all sent": retuning or rebooting now cuts it off mid-transmission.
+  bool txInFlight() const { return outbound != NULL || raw_outbound; }
   PacketManager* _mgr;
   Radio* _radio;
   MillisecondClock* _ms;

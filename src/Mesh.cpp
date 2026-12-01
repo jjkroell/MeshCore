@@ -191,7 +191,7 @@ void Mesh::otaLaneStep() {
 
   if (!L.on_air) {   // armed: retune once the CLI reply has gone out (TX idle), or at the hard cap
     if ((int32_t)(now - L.arm_at) < 0) return;
-    if (_mgr->getOutboundTotal() != 0 && (int32_t)(now - L.arm_hard) < 0) return;
+    if ((_mgr->getOutboundTotal() != 0 || txInFlight()) && (int32_t)(now - L.arm_hard) < 0) return;
     if (!otaRadioRetune(L.freq, L.bw, L.sf, L.cr)) { otaLaneEnd(LN::E_NORADIO); return; }
     L.on_air = true; L.heard = false;
     L.on_at = now; L.last_rx = now;
@@ -219,7 +219,9 @@ void Mesh::otaLaneStep() {
   if (L.autolane && !L.heard && (uint32_t)(now - L.on_at) > OTA_AUTOLANE_FIRST_MS) { otaLaneEnd(LN::E_IDLE); return; }
   if (L.role == LN::FETCH) {
     if (L.bye_sent) {                                   // autolane: leave once the goodbye has been sent
-      bool tx_left = _mgr->getOutboundTotal() != 0 || _ota_raw_n != 0;   // the goodbye is a raw direct frame
+      // the goodbye is a raw direct frame; wait until it has actually finished transmitting (txInFlight),
+      // not just left the queue -- retuning mid-frame cut it off (fetcher left the lane after 2 ms)
+      bool tx_left = _mgr->getOutboundTotal() != 0 || _ota_raw_n != 0 || txInFlight();
       if (tx_left && (uint32_t)(now - L.bye_at) < 3000) return;
       oc.bye_wait_ms = (uint16_t)(now - L.bye_at);
       if (tx_left) oc.bye_capped++;
@@ -262,7 +264,7 @@ void Mesh::loop() {
         oc.apply_at = futureMillis(1500);
         oc.apply_hard = futureMillis(15000);
       } else if (millisHasNowPassed(oc.apply_at) &&
-                 (_mgr->getOutboundTotal() == 0 || millisHasNowPassed(oc.apply_hard))) {
+                 ((_mgr->getOutboundTotal() == 0 && !txInFlight()) || millisHasNowPassed(oc.apply_hard))) {
         ota::ota_reboot_to_apply();          // does not return
       }
     }
