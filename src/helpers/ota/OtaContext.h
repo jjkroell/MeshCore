@@ -82,6 +82,7 @@ struct OtaContext {
   bool     install_req = false;
   // goodbye diagnostics (`ota autolane bye`): fetch side wait for the DONE to go out, OTA floods heard on a lane
   uint16_t bye_capped = 0, bye_wait_ms = 0, lane_flood_rx = 0;
+  uint16_t serve_end_bye = 0, serve_end_quiet = 0;   // automatic serve lanes: ended by the goodbye / quiet timer
   char     install_msg[96] = {0};
   char     hw_id[33] = {0};                 // this device's hardware tag (from board.getOtaHwId(), set in begin)
 
