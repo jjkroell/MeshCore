@@ -208,6 +208,7 @@ protected:
   bool          _ota_was_complete = false;       // fetch state was COMPLETE last loop (edge detection)
   unsigned long _ota_complete_at = 0;            // when the current fetch completed
   bool          _ota_announce_now = false;       // send the next beacon even if periodic beacons are off
+  uint8_t       _ota_share_beacons = 0;          // lane-only: beacons still due for a just-fetched update (now + mid-hold)
 #endif
 
   /**
@@ -264,6 +265,7 @@ public:
   Packet* createOtaPacket(const uint8_t* data, size_t len);
   // Flood-send at the lowest priority (so OTA never competes with mesh traffic).
   void sendOtaFlood(Packet* packet, uint32_t delay_millis = 0);
+  void sendOtaZeroHop(Packet* packet, uint32_t delay_millis = 0);   // lane-only: direct, empty path, never relayed
 #endif
   Packet* createTrace(uint32_t tag, uint32_t auth_code, uint8_t flags = 0);
   Packet* createControlData(const uint8_t* data, size_t len);

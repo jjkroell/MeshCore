@@ -29,7 +29,11 @@ namespace mesh {
 void Mesh::otaSendAdapter(void* ctx, const uint8_t* msg, uint16_t len, bool /*flood*/) {
   Mesh* m = (Mesh*)ctx;
   Packet* p = m->createOtaPacket(msg, len);
-  if (p) m->sendOtaFlood(p);
+  if (!p) return;
+  // Lane-only: updates only move between direct neighbours, so every OTA packet (beacon, catalog, lane
+  // handshake) goes out ZERO-HOP — a direct-route packet with an empty path, which no node relays.
+  if (ota::ota_ctx().manager.lane_only()) m->sendOtaZeroHop(p);
+  else m->sendOtaFlood(p);
 }
 
 // Direct frames (fast lane): queue one OTA message as a raw [0xF2][0x00][msg] frame. The Dispatcher sends it
@@ -76,7 +80,9 @@ bool Mesh::onRecvRaw(const uint8_t* raw, int len) {
 
 // Runtime OTA flood reach (`ota config hops`, persisted in NodePrefs): accept packets up to N hops away and
 // relay those still under N hops. 0 = direct only. Overridable per-role by subclassing.
-uint8_t Mesh::getOtaHopLimit() const { return ota::ota_ctx().manager.max_hops(); }
+uint8_t Mesh::getOtaHopLimit() const {
+  return ota::ota_ctx().manager.lane_only() ? 0 : ota::ota_ctx().manager.max_hops();   // lane-only: neighbours only
+}
 #endif
 
 void Mesh::begin() {
@@ -305,19 +311,27 @@ void Mesh::loop() {
   }
   if (millisHasNowPassed(_next_ota_announce)) {   // auto-advertise so peers discover us (tiny beacon)
     ota::OtaContext& oc = ota::ota_ctx();
-    bool in_burst = _ota_announce_count < OTA_ANNOUNCE_BURST;
+    bool lane_only = oc.manager.lane_only();
+    // Lane-only: beacon ONLY while holding an update a neighbour can download (a fetched update, before it is
+    // installed). Our own running image is no use to a neighbour (full size, unsigned), so no boot burst and
+    // no periodic beacon for it; it is still served, so a direct `ota neighbors` query gets an answer.
+    bool share = oc.manager.fetchState() == ota::OtaManager::COMPLETE;
+    bool in_burst = !lane_only && _ota_announce_count < OTA_ANNOUNCE_BURST;
     uint32_t mins = oc.manager.advert_mins();     // periodic cadence in minutes; 0 = disabled (boot burst only)
-    if (in_burst || mins != 0 || _ota_announce_now) {
+    if (!oc.serving) oc.serving = ota::ota_serve_self(oc, 0);   // self-serve set up once (answers queries)
+    bool share_beacon = lane_only && share && _ota_share_beacons > 0;
+    if (!share) _ota_share_beacons = 0;
+    if (_ota_announce_now || in_burst || share_beacon || (mins != 0 && (!lane_only || share))) {
       _ota_announce_now = false;
-      // To be discoverable as a source of our OWN firmware, set up flash-backed self-serve once; then the
-      // beacon (announce) advertises our served set and peers can QUERY + fetch it.
-      if (!oc.serving) oc.serving = ota::ota_serve_self(oc, 0);
       oc.manager.announce();
       if (_ota_announce_count < 250) _ota_announce_count++;
+      if (share_beacon) _ota_share_beacons--;
     }
     // Re-arm: tight spacing during the boot burst; afterwards the fixed cadence (default 24h). When periodic
     // advert is disabled (0), re-check on a slow timer so a later `ota config advert <mins>` takes effect live.
-    uint32_t gap = in_burst       ? OTA_ANNOUNCE_BURST_MS
+    // Lane-only, just fetched: one more beacon half way through the share hold for neighbours that missed it.
+    uint32_t gap = (lane_only && _ota_share_beacons > 0) ? OTA_AUTOLANE_SHARE_MS / 2
+                 : in_burst       ? OTA_ANNOUNCE_BURST_MS
                  : (mins != 0)    ? mins * 60000UL
                                   : OTA_ANNOUNCE_DISABLED_POLL_MS;
     _next_ota_announce = futureMillis(gap);
@@ -353,7 +367,8 @@ void Mesh::otaInstallStep() {
       // next hop can ask us for a lane. Jittered so a cluster that finished together doesn't beacon at once.
       if (oc.manager.autolaneActive()) {
         _next_ota_announce = futureMillis(5000 + _rng->nextInt(0, 10000));
-        _ota_announce_now = true;
+        if (oc.manager.lane_only()) _ota_share_beacons = 2;   // now, and again half way through the hold
+        else _ota_announce_now = true;
       }
     }
     _ota_was_complete = complete;
@@ -1043,6 +1058,14 @@ Packet* Mesh::createOtaPacket(const uint8_t* data, size_t len) {
   memcpy(packet->payload, data, len);
   packet->payload_len = len;
   return packet;
+}
+
+void Mesh::sendOtaZeroHop(Packet* packet, uint32_t delay_millis) {
+  packet->header &= ~PH_ROUTE_MASK;
+  packet->header |= ROUTE_TYPE_DIRECT;
+  packet->setPathHashSizeAndCount(1, 0);   // empty path = zero hop: heard by neighbours, relayed by no one
+  _tables->markSeen(packet);
+  sendPacket(packet, OTA_TX_PRIORITY, delay_millis);
 }
 
 void Mesh::sendOtaFlood(Packet* packet, uint32_t delay_millis) {
