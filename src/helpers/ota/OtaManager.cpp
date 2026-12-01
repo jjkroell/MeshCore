@@ -175,7 +175,12 @@ void OtaManager::serveFetched() {
   if (!mota_parse_manifest(head, mfl, m)) return;
   MotaDesc& d = _fetch_desc;
   memcpy(d.mid, _fid, 4);
-  d.target_id = m.target_id; d.fw_version = m.fw_version; d.codec_id = m.codec_id; d.flags = m.flags;
+  _fcarry = m.target_id != _target;
+  _fdepth = _fcarry ? (uint8_t)((memcmp(_cand_mid, _fid, 4) == 0 ? _cand_depth : 0) + 1) : 0;
+  if (_fdepth > 3) _fdepth = 3;
+  _carry_touch = _now_ms;
+  d.target_id = m.target_id; d.fw_version = m.fw_version; d.codec_id = m.codec_id;
+  d.flags = (uint8_t)((m.flags & 0x0F) | (_fdepth << OTA_ROWF_DEPTH_SHIFT));
   d.total_size = _ftotal; d.leaves_off = _floff; d.block_count = _fbc;
   d.payload_off = _fpoff; d.payload_size = _fpsize;
   _fetch_served = true;
@@ -485,13 +490,25 @@ void OtaManager::handleHave(const uint8_t* m, uint16_t n) {
     CatRow& c = _catalog[slot];
     c.target_id = target; c.fw_version = fwver; c.codec = codec; c.flags = flags; c.last_ms = _now_ms;
     if (have_count > c.have_max) c.have_max = have_count;             // best-known progress among sources
-    if (wantRow(mid, target, codec, flags)) considerFetch(mid, target, hv.seeder_id, src_direct);
+    if (wantRow(mid, target, codec, flags)) {
+      if (target != _target) {   // carry: remember how deep in a carry chain this copy already is
+        memcpy(_cand_mid, mid, 4); _cand_depth = (uint8_t)((flags & OTA_ROWF_DEPTH_MASK) >> OTA_ROWF_DEPTH_SHIFT);
+      }
+      considerFetch(mid, target, hv.seeder_id, src_direct);
+    }
   }
 }
 
 bool OtaManager::wantRow(const uint8_t* mid, uint32_t target, uint8_t codec, uint8_t flags) const {
   if (!_fetch || _fstate == FETCHING || _fstate == WANT_MANIFEST || _fstate == PAUSED) return false;  // busy
   if (_fstate == COMPLETE && memcmp(mid, _fid, 4) == 0) return false;             // already have it
+  if (target != _target && !_have_desired_mid && !_desired_target) {              // another board's update
+    if (!_carry || _autofetch == AUTOFETCH_OFF) return false;
+    if (!(flags & MFLAG_SIGNED)) return false;                                    // carry signed updates only
+    if (((flags & OTA_ROWF_DEPTH_MASK) >> OTA_ROWF_DEPTH_SHIFT) >= OTA_CARRY_MAX) return false;   // chain long enough
+    if (_fstate == COMPLETE) return false;     // holding an update (ours or another carry): one at a time
+    return true;                               // codec not checked: we never apply it
+  }
   if (!codecOk(codec)) return false;                                              // can't apply this codec
   if (_have_desired_mid)                                                          // manual pull of a specific mid
     return memcmp(mid, _desired_mid, 4) == 0 && (_desired_target == 0 || target == _desired_target);
@@ -839,7 +856,9 @@ void OtaManager::handleManifest(const uint8_t* m, uint16_t n) {
   const uint8_t* mf = _mf_buf;                   // fully reassembled manifest-minus-leaves
   uint32_t mfl = _mf_len;
   if (mfl != MOTA_MFL) { _fstate = FAILED; return; }   // manifest-minus-leaves is a fixed 197 bytes
-  if (!codecOk(mf[56])) { _fstate = IDLE; return; }   // codec we can't apply (lying/stale ADV) — abort
+  bool foreign = rd_u32le(mf + 3) != _target;          // another board's update: carry it, never apply it
+  if (foreign && !_carry && !_desired_target) { _fstate = IDLE; return; }
+  if (!foreign && !codecOk(mf[56])) { _fstate = IDLE; return; }   // codec we can't apply (lying/stale ADV) — abort
   uint32_t payload_size = rd_u32le(mf + 15);
   uint8_t  bsl = mf[19];
   uint32_t bs = 1u << bsl;
@@ -1179,6 +1198,11 @@ void OtaManager::noteOverheardReq(const uint8_t* m, uint16_t n) {
 }
 
 void OtaManager::loop() {
+  if (carrying() && !_al_serving && (int32_t)(_now_ms - _carry_touch) >= (int32_t)OTA_CARRY_HOLD_MS) {
+    reset_session();                 // nobody asked for it for the whole hold: erase the carried copy
+    if (_fetch) _fetch->discard();
+    if (_carry_dropped < 0xFFFF) _carry_dropped++;
+  }
   alTick();                                  // autolane: ASK timeouts / retries (independent of the fetch state)
   // fire a scheduled catalog query once its jitter has elapsed (unless overhearing already suppressed it)
   if (_pq_active && (int32_t)(_now_ms - _pq_at) >= 0) {
@@ -1232,6 +1256,9 @@ void OtaManager::loop() {
 // ---------------- dispatch ----------------
 
 void OtaManager::on_message(const uint8_t* msg, uint16_t len, bool via_direct) {
+  if (_fcarry && _fstate == COMPLETE && len >= 5 && memcmp(msg + 1, _fid, 4) == 0 &&
+      (msg[0] == OTA_GET_MANIFEST || msg[0] == OTA_GET_LEAVES || msg[0] == OTA_REQ || msg[0] == OTA_REQ_PROOF))
+    _carry_touch = _now_ms;          // a neighbour is fetching the carried copy: keep it another full hold
   switch (ota_msg_type(msg, len)) {
     case OTA_ADV:          handleAdv(msg, len); break;
     case OTA_QUERY:        handleQuery(msg, len); break;
