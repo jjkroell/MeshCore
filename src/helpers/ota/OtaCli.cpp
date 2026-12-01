@@ -284,6 +284,13 @@ bool handle_ota_command(const char* command, char* reply, mesh::MainBoard& board
       if (c.lane.role != OtaContext::Lane::NONE) { strcpy(reply, "ERR a lane is already active (`ota lane off`)"); return true; }
       use_lane = true;
     }
+    // Lane-only firmware: a transfer never runs on the home channel. Without radio settings the pull only
+    // makes sense while this node is already on a lane.
+    if (!use_lane && c.manager.lane_only() && !(c.lane.role != OtaContext::Lane::NONE && c.lane.on_air)) {
+      snprintf(reply, 160, "ERR transfers run on a lane only: ota pull %s flash F,BW,SF,CR[,MIN]  e.g. 915.5,500,5,5,20",
+               selstr);
+      return true;
+    }
 #if defined(NRF52_PLATFORM)
     // Check the bootloader BEFORE fetching: without the OTA-apply marker the install is refused anyway, after
     // the whole transfer has crossed the mesh.
