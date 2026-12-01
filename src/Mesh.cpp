@@ -220,6 +220,8 @@ void Mesh::otaLaneStep() {
   if (L.role == LN::FETCH) {
     if (L.bye_sent) {                                   // autolane: leave once the goodbye has been sent
       if (_mgr->getOutboundTotal() != 0 && (uint32_t)(now - L.bye_at) < 3000) return;
+      oc.bye_wait_ms = (uint16_t)(now - L.bye_at);
+      if (_mgr->getOutboundTotal() != 0) oc.bye_capped++;
       otaLaneEnd(L.bye_why); return;
     }
     ota::OtaManager::FetchState fs = oc.manager.fetchState();
@@ -683,7 +685,7 @@ DispatcherAction Mesh::onRecvPacket(Packet* pkt) {
       // ONLY to avoid re-flooding the same packet more than once.
       bool seen = _tables->wasSeen(pkt);
       if (!seen) _tables->markSeen(pkt);   // test-and-set: record it so we re-flood this copy at most once
-      if (ota::ota_ctx().lane.on_air) { ota::ota_ctx().lane.last_rx = _ms->getMillis(); ota::ota_ctx().lane.heard = true; }
+      if (ota::ota_ctx().lane.on_air) { ota::ota_ctx().lane.last_rx = _ms->getMillis(); ota::ota_ctx().lane.heard = true; ota::ota_ctx().lane_flood_rx++; }
       ota::ota_ctx().manager.set_clock(_ms->getMillis());                 // discovery jitter/ages
       ota::ota_ctx().manager.set_wallclock(_rtc->getCurrentTime());       // autolane time window
       ota::ota_ctx().manager.set_rx_hops(n);                              // autolane: neighbours only

@@ -361,7 +361,12 @@ bool handle_ota_command(const char* command, char* reply, mesh::MainBoard& board
   // ---- automatic fast lane: settings + what it's doing now (`ota autolane`, `ota autolane lanes`) ----
   } else if (is_cmd(a, "autolane|al", &rest)) {
     OtaManager& m = c.manager;
-    if (strcmp(rest, "lanes") != 0) {
+    if (strcmp(rest, "bye") == 0) {                   // goodbye (LANE_DONE) diagnostics
+      static const char* const WHY[] = {"-", "not serving", "other peer", "other id"};
+      snprintf(reply, 160, "bye: sent %u skipped %u | last wait %ums capped %u | DONE to us %u matched %u last miss %s | lane floods heard %u",
+               (unsigned)m.bye_tx, (unsigned)m.bye_skip, (unsigned)c.bye_wait_ms, (unsigned)c.bye_capped,
+               (unsigned)m.done_rx, (unsigned)m.done_ok, WHY[m.done_why < 4 ? m.done_why : 0], (unsigned)c.lane_flood_rx);
+    } else if (strcmp(rest, "lanes") != 0) {
       static const char* const ST[] = {"idle", "asking", "waiting", "on lane"};
       static const char* const RS[] = {"", "busy", "window", "no shared lane", "doesn't have it", "autolane off",
                                        "lane nearby", "unfinished"};

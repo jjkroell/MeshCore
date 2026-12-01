@@ -80,6 +80,8 @@ struct OtaContext {
   // on top of that overflowed the 4 KB nRF52 loop stack and hung the node. install_msg = the last refusal
   // reason (shown by `ota status`); cleared by a new `ota install`.
   bool     install_req = false;
+  // goodbye diagnostics (`ota autolane bye`): fetch side wait for the DONE to go out, OTA floods heard on a lane
+  uint16_t bye_capped = 0, bye_wait_ms = 0, lane_flood_rx = 0;
   char     install_msg[96] = {0};
   char     hw_id[33] = {0};                 // this device's hardware tag (from board.getOtaHwId(), set in begin)
 
