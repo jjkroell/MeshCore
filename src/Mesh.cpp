@@ -101,8 +101,9 @@ void Mesh::begin() {
   _next_ota_announce = futureMillis(OTA_ANNOUNCE_BOOT_MS);    // advertise our own fw shortly after boot
   ota::ota_ctx().lane_supported = otaCanRetune();
   ota::ota_ctx().manager.set_direct_sender(Mesh::otaSendDirectAdapter);   // same ctx (this) as the mesh sender
-  ota::ota_ctx().manager.set_lane_only(true);
-  ota::ota_ctx().manager.set_carry(true);       // pass other boards' updates along (never installed)   // transfers ONLY on a lane (manual or autolane), never the home channel
+  ota::ota_ctx().manager.set_lane_only(true);   // transfers ONLY on a lane (manual or autolane), never the home channel
+  ota::ota_ctx().manager.set_carry(true);       // pass other boards' updates along (never installed)
+  { ota::SelfFwInfo fi; if (ota::ota_self_firmware(fi) && fi.valid) ota::ota_ctx().manager.set_self_base(fi.body_hash); }
   ota::ota_ctx().manager.set_lane_starter(Mesh::otaLaneStartAdapter);     // autolane (off unless configured)
   ota::ota_ctx().sign_fn = Mesh::otaSignAdapter;                          // `ota sign` (USB only, manifests only)
   ota::ota_ctx().sign_ctx = this;

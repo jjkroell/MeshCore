@@ -559,3 +559,38 @@ TEST(OtaAutolane, HoldEndsWhenThePairIsHeardHome) {
   run(20000);   // B beacons ~5 s after completing
   EXPECT_FALSE(c->m.alHeld()) << "C still holding though B is back home";
 }
+
+// A catalog heard while not interested is looked at again later: B had autofetch off when A's catalog came
+// in; once it is turned on, B fetches without A changing its offer or beaconing again.
+TEST(OtaAutolane, RecheckCachedCatalogWhenIdle) {
+  reset({{1}, {0}});
+  LNode* a = add_board(0); LNode* b = add_board(SIM_TARGET_ID);
+  b->m.set_autofetch(OtaManager::AUTOFETCH_OFF);
+  ASSERT_TRUE(a->m.serve(SIM_MOTA_2K, SIM_MOTA_2K_LEN));
+  a->m.announce();
+  run(5000);
+  b->m.queryAll();
+  run(120000);
+  ASSERT_GT(b->m.catalogCount(), 0) << "B never cached A's catalog";
+  EXPECT_EQ(b->m.fetchState(), OtaManager::IDLE);
+  b->m.set_autofetch(OtaManager::AUTOFETCH_SIGNED);
+  run(1800000, [&] { return has_update(b); });
+  EXPECT_TRUE(has_update(b));
+  EXPECT_EQ(home_data, 0);
+}
+
+// A carrier that erased its copy does not carry the same update again, though the source still offers it.
+TEST(OtaAutolane, ErasedCarryIsNotFetchedAgain) {
+  reset({{1}, {0}});
+  LNode* a = add_board(0); LNode* r = add_board(OTHER_TARGET);
+  ASSERT_TRUE(a->m.serve(SIM_MOTA_2K, SIM_MOTA_2K_LEN));
+  a->m.announce();
+  run(3600000, [&] { return r->m.carrying(); });
+  ASSERT_TRUE(r->m.carrying());
+  run(OTA_CARRY_HOLD_MS + 120000);
+  ASSERT_EQ(r->m.carryDropped(), 1);
+  a->m.announce();
+  run(2 * 3600000);
+  EXPECT_FALSE(r->m.carrying()) << "carried the same update again";
+  EXPECT_EQ(r->m.carryDropped(), 1);
+}
