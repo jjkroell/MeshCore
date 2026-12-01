@@ -589,6 +589,9 @@ void OtaManager::alWait(uint32_t ms, uint8_t reason) {
 }
 
 void OtaManager::alTry() {
+  // Already got it another way (a manual `ota pull`, or another neighbour's lane) while this plan waited:
+  // drop the plan instead of asking for a lane for an update we hold.
+  if (_fstate == COMPLETE && memcmp(_fid, _al_mid, 4) == 0) { alReset(); _al_reason = LANE_R_NONE; return; }
   if (_al_serving) { alWait(30000, LANE_R_BUSY); return; }                      // we're on a lane ourselves
   if (!laneWindowOpen()) { alWait(60000, LANE_R_WINDOW); return; }              // re-check every minute
   if (alHeld()) { alWait(_hold_until - _now_ms + 2000 + rngNext() % 8000, LANE_R_NEARBY); return; }
@@ -598,6 +601,7 @@ void OtaManager::alTry() {
 
 // The neighbour can't (or won't ever) do a lane for this update: fetch it the normal way.
 void OtaManager::alFallback() {
+  if (_fstate == COMPLETE && memcmp(_fid, _al_mid, 4) == 0) { alReset(); _al_reason = LANE_R_NONE; return; }   // already have it
   memcpy(_nolane_mid, _al_mid, 4); memcpy(_nolane_peer, _al_peer, 4); _nolane_set = true;
   uint8_t mid[4]; memcpy(mid, _al_mid, 4);
   uint32_t target = _al_target;
