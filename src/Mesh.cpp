@@ -310,8 +310,30 @@ void Mesh::loop() {
                                   : OTA_ANNOUNCE_DISABLED_POLL_MS;
     _next_ota_announce = futureMillis(gap);
   }
+  otaInstallStep();
+#endif
+}
+
+#if defined(ENABLE_OTA)
+// Installs run here, straight off the main loop, never inside a CLI handler: apply_fetched's Ed25519 verify
+// needs ~3 KB of stack, and the nRF52 Arduino loop task only has 4 KB. Inside the remote-admin receive chain
+// (checkRecv -> onRecvPacket -> onPeerDataRecv -> CLI) that overflowed and hung the node. noinline so these
+// buffers don't sit in Mesh::loop's frame underneath every packet receive.
+void Mesh::otaInstallStep() {
+  ota::OtaContext& oc = ota::ota_ctx();
+  if (oc.install_req) {   // `ota install` (USB or remote admin): the CLI only queued it
+    oc.install_req = false;
+    if (oc.manager.fetchState() == ota::OtaManager::IDLE) oc.manager.resumeStaged(nullptr);   // after a reboot
+    if (oc.apply_pending) {
+      // already approved and rebooting
+    } else if (oc.manager.fetchState() != ota::OtaManager::COMPLETE || oc.fetch_store.staged_size() == 0) {
+      strcpy(oc.install_msg, "no complete update fetched");
+    } else {
+      char msg[100];
+      if (!oc.apply_fetched(msg)) { strncpy(oc.install_msg, msg, sizeof(oc.install_msg) - 1); oc.install_msg[sizeof(oc.install_msg) - 1] = 0; }
+    }
+  }
   {   // auto-install (once per COMPLETE fetch): only signed images, and apply_fetched enforces trust
-    ota::OtaContext& oc = ota::ota_ctx();
     bool complete = oc.manager.fetchState() == ota::OtaManager::COMPLETE;
     if (complete && !_ota_was_complete) {
       _ota_complete_at = _ms->getMillis();
@@ -334,8 +356,8 @@ void Mesh::loop() {
       oc.apply_fetched(msg);   // arms + sets apply_pending only if signed & allowlisted; refused otherwise
     }
   }
-#endif
 }
+#endif
 
 bool Mesh::allowPacketForward(const mesh::Packet* packet) { 
   return false;  // by default, Transport NOT enabled

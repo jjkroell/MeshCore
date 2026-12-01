@@ -182,6 +182,7 @@ protected:
   // autolane: OtaManager agreed a lane with a neighbour -> arm it (false if this node can't right now)
   static bool otaLaneStartAdapter(void* ctx, uint8_t role, const ota::LaneSpec& lane, const uint8_t* mid, uint32_t target);
   bool otaInstallHeldForSharing();        // autolane: keep a fresh update (don't auto-install) while sharing it
+  void otaInstallStep() __attribute__((noinline));   // queued `ota install` + auto-install (own frame, see .cpp)
   static void otaSignAdapter(void* ctx, uint8_t* sig, const uint8_t* msg, int len);   // `ota sign`
 
   // OTA mesh-integration is centralized in Mesh::begin()/loop()/dispatch, so every role (repeater,

@@ -75,6 +75,12 @@ struct OtaContext {
   static const uint8_t AUTOINSTALL_OFF = 0, AUTOINSTALL_TRUSTED = 1;
   uint8_t  autoinstall = AUTOINSTALL_OFF;   // 1 = auto-apply a COMPLETE fetch IF signed + allowlisted
   bool     config_dirty = false;            // CLI set a policy/key -> CommonCLI persists + clears
+  // `ota install` only QUEUES the install; the mesh loop runs it (Mesh::otaRunQueuedInstall). Over remote
+  // admin the CLI runs deep inside the radio receive chain, and apply_fetched (Ed25519 verify ~3 KB of stack)
+  // on top of that overflowed the 4 KB nRF52 loop stack and hung the node. install_msg = the last refusal
+  // reason (shown by `ota status`); cleared by a new `ota install`.
+  bool     install_req = false;
+  char     install_msg[96] = {0};
   char     hw_id[33] = {0};                 // this device's hardware tag (from board.getOtaHwId(), set in begin)
 
   // ---- Pull destinations (`ota pull <#> <dest>`): where a fetched .mota is staged. `flash` (fetch_store,

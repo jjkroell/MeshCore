@@ -120,7 +120,9 @@ bool handle_ota_command(const char* command, char* reply, mesh::MainBoard& board
     char selfhx[9]; if (s && fi.valid) mesh::Utils::toHex(selfhx, fi.body_hash, 4); else strcpy(selfhx, "?");
     OtaManager::FetchState fs = c.manager.fetchState();
     char dl[80];
-    if (fs == OtaManager::IDLE) {
+    if (c.install_msg[0] && !c.apply_pending && !c.install_req) {   // the last `ota install` was refused: say why
+      snprintf(dl, sizeof dl, "install refused: %s", c.install_msg);
+    } else if (fs == OtaManager::IDLE) {
       strcpy(dl, "no download");
     } else {
       char midhx[9]; mesh::Utils::toHex(midhx, c.manager.fetchManifestId(), 4);
@@ -470,18 +472,20 @@ bool handle_ota_command(const char* command, char* reply, mesh::MainBoard& board
     // FIRST failing gate, so the operator knows exactly why it refused; it proceeds only if all pass.
     // After a reboot a finished download is still in flash but not loaded (Mesh.cpp doesn't adopt a complete
     // container at boot): pick it up here. Safe — apply_fetched still checks payload, base and signature.
-    if (c.manager.fetchState() == OtaManager::IDLE) c.manager.resumeStaged(nullptr);
-    if (c.manager.fetchState() != OtaManager::COMPLETE || c.fetch_store.staged_size() == 0) {
-      sprintf(reply, "ERR no complete update fetched (fetch=%c %u/%u)",
-              fstate_char(c.manager.fetchState()), (unsigned)c.manager.blocksHave(),
-              (unsigned)c.manager.blocksTotal());
-      return true;
+    // The checks + approval run from the mesh loop, NOT here: over remote admin this handler sits deep in the
+    // radio receive chain and the Ed25519 verify on top of it overflowed the nRF52 loop stack (node hung).
+    // So queue it and reply at once; the loop verifies, approves, and reboots once this reply has been sent.
+    // A refusal is kept in install_msg and shown by `ota status`.
+    if (c.apply_pending) {
+      strcpy(reply, "OK already installing: rebooting into the bootloader once replies are sent");
+    } else if (c.manager.fetchState() != OtaManager::IDLE && c.manager.fetchState() != OtaManager::COMPLETE) {
+      sprintf(reply, "ERR download not finished (fetch=%c %u/%u)", fstate_char(c.manager.fetchState()),
+              (unsigned)c.manager.blocksHave(), (unsigned)c.manager.blocksTotal());
+    } else {
+      c.install_msg[0] = 0;
+      c.install_req = true;
+      strcpy(reply, "OK install queued: checking now; reboots to install in a few s if it passes, else `ota status` says why");
     }
-    // On success the slot is armed but NOT yet rebooted — defer so this reply reaches the operator first;
-    // the mesh loop reboots once it has been transmitted (same path used by auto-install).
-    char m2[100];
-    bool ok = c.apply_fetched(m2);
-    sprintf(reply, "%s | %s", ok ? "OK" : "ERR", m2);
 
   // ---- external folder relay: advertise + serve `.mota` from a host daemon over the seeder UART, so the
   //      node hosts MANY images (any architecture) it doesn't hold in flash. Trustless (fetchers verify). --
