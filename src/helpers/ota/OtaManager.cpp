@@ -692,8 +692,11 @@ void OtaManager::handleLane(const uint8_t* m, uint16_t n) {
     return;
   }
   if (lm.kind == LANE_DONE) {   // addressed to us: on the lane, our fetcher saying goodbye
-    if (_al_serving && memcmp(lm.from, _al_serve_peer, 4) == 0 && memcmp(lm.mid, _al_serve_mid, 4) == 0)
-      _al_peer_left = true;
+    done_rx++;
+    if (!_al_serving) done_why = 1;
+    else if (memcmp(lm.from, _al_serve_peer, 4) != 0) done_why = 2;
+    else if (memcmp(lm.mid, _al_serve_mid, 4) != 0) done_why = 3;
+    else { _al_peer_left = true; done_ok++; }
     return;
   }
 
@@ -743,7 +746,8 @@ void OtaManager::inviteNext() {
 }
 
 void OtaManager::lane_bye() {
-  if (_al_state != AL_LANE) return;
+  if (_al_state != AL_LANE) { bye_skip++; return; }
+  bye_tx++;
   sendLane(LANE_DONE, _al_peer, _al_mid, _lanes[_al_spec], _fstate == COMPLETE ? LANE_R_NONE : LANE_R_UNFINISHED);
 }
 

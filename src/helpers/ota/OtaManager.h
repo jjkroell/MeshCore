@@ -592,6 +592,12 @@ private:
   LaneSpec   _al_serve_lane = {0, 0, 0, 0, 0};
   uint32_t   _al_served_ms = 0;
   uint16_t   _al_n_served = 0, _al_n_fetched = 0;
+public:
+  // goodbye (LANE_DONE) diagnostics, shown by `ota autolane bye`
+  uint16_t   bye_tx = 0, bye_skip = 0;            // fetch side: DONE sent on the lane / lane_bye with no AL_LANE
+  uint16_t   done_rx = 0, done_ok = 0;            // DONE addressed to us / ... that matched our serve lane
+  uint8_t    done_why = 0;                        // last mismatch: 1 not serving, 2 other peer, 3 other mid
+private:
   uint8_t    _al_alt[4] = {0};                   // another direct source of _al_mid heard while negotiating
   bool       _al_alt_set = false;
   uint8_t    _al_bad_mid[4] = {0};               // sources that can't do a lane for this update (per source,
