@@ -625,6 +625,11 @@ void OtaManager::alFallback() {
 }
 
 void OtaManager::alTick() {
+  // Got the update another way (a manual lane pull, another neighbour) while a plan for it waited: drop the
+  // plan now rather than when its wait runs out. (A plan on its lane is closed by on_lane_end.)
+  if (_al_state != AL_IDLE && _al_state != AL_LANE && _fstate == COMPLETE && memcmp(_fid, _al_mid, 4) == 0) {
+    alReset(); _al_reason = LANE_R_NONE;
+  }
   // serve side: the invited neighbour never asked (gone, or got it elsewhere) -> next in line
   if (_inv_pending && (int32_t)(_now_ms - _inv_at) >= (int32_t)OTA_AL_INVITE_MS) { _inv_pending = false; inviteNext(); }
   if (_al_state == AL_ASKING && (int32_t)(_now_ms - _al_next) >= 0) {
