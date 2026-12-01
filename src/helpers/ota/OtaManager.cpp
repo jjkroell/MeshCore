@@ -446,8 +446,25 @@ void OtaManager::sendQuery(const uint8_t* seeder, const uint8_t* digest, uint32_
 // User-initiated browse (`ota neighbors`): ask every known source now (no jitter — infrequent + explicit).
 void OtaManager::queryAll() { for (uint8_t i = 0; i < _n_src; i++) sendQuery(_sources[i].seeder, _sources[i].digest, 0); }
 
-// A catalog reply: record each mOTA (deduped by mid; distinct-source count for the UI), and if a row
-// matches our fetch interest (auto-fetch own-target, or a pending pull/want), begin fetching it.
+void OtaManager::reconsiderCatalog() {
+  if (_autofetch == AUTOFETCH_OFF && !_have_desired_mid && !_desired_target) return;
+  if (_fstate != IDLE && _fstate != FAILED) return;
+  if (_al_state != AL_IDLE || _al_serving) return;
+  for (uint8_t i = 0; i < _n_cat; i++) {
+    const CatRow& c = _catalog[i];
+    if ((uint32_t)(_now_ms - c.last_ms) > OTA_RECHECK_MAX_AGE_MS) continue;
+    if (!wantRow(c.mid, c.target_id, c.codec, c.flags)) continue;
+    for (uint8_t k = 0; k < c.n_seeders; k++) {
+      if (!sourceDirect(c.seeders[k])) continue;
+      if (c.target_id != _target) {
+        memcpy(_cand_mid, c.mid, 4); _cand_depth = (uint8_t)((c.flags & OTA_ROWF_DEPTH_MASK) >> OTA_ROWF_DEPTH_SHIFT);
+      }
+      considerFetch(c.mid, c.target_id, c.seeders[k], true);
+      return;
+    }
+  }
+}
+
 void OtaManager::heardHome(const uint8_t* id) {
   if (!alHeld() || _rx_hops != 0) return;
   if (memcmp(id, _hold_a, 4) != 0 && memcmp(id, _hold_b, 4) != 0) return;
@@ -458,6 +475,8 @@ void OtaManager::heardHome(const uint8_t* id) {
   }
 }
 
+// A catalog reply: record each mOTA (deduped by mid; distinct-source count for the UI), and if a row
+// matches our fetch interest (auto-fetch own-target, or a pending pull/want), begin fetching it.
 void OtaManager::handleHave(const uint8_t* m, uint16_t n) {
   HaveMsg hv;
   if (!decode_have(m, n, hv)) return;
@@ -514,6 +533,7 @@ void OtaManager::handleHave(const uint8_t* m, uint16_t n) {
 bool OtaManager::wantRow(const uint8_t* mid, uint32_t target, uint8_t codec, uint8_t flags) const {
   if (!_fetch || _fstate == FETCHING || _fstate == WANT_MANIFEST || _fstate == PAUSED) return false;  // busy
   if (_fstate == COMPLETE && memcmp(mid, _fid, 4) == 0) return false;             // already have it
+  if (!_have_desired_mid && !_desired_target && skipped(mid)) return false;       // wrong base / carried before
   if (target != _target && !_have_desired_mid && !_desired_target) {              // another board's update
     if (!_carry || _autofetch == AUTOFETCH_OFF) return false;
     if (!(flags & MFLAG_SIGNED)) return false;                                    // carry signed updates only
@@ -871,6 +891,12 @@ void OtaManager::handleManifest(const uint8_t* m, uint16_t n) {
   bool foreign = rd_u32le(mf + 3) != _target;          // another board's update: carry it, never apply it
   if (foreign && !_carry && !_desired_target) { _fstate = IDLE; return; }
   if (!foreign && !codecOk(mf[56])) { _fstate = IDLE; return; }   // codec we can't apply (lying/stale ADV) — abort
+  // An auto-fetched delta for our board built on another base (already installed it, or we're on older/other
+  // firmware) can never be installed here: stop now and don't try it again.
+  if (!foreign && !(mf[1] & MFLAG_FULL) && _self_base_set && !_have_desired_mid && !_desired_target
+      && memcmp(mf + 89, _self_base, 8) != 0) {
+    skip(_fid); _fstate = IDLE; return;
+  }
   uint32_t payload_size = rd_u32le(mf + 15);
   uint8_t  bsl = mf[19];
   uint32_t bs = 1u << bsl;
@@ -1211,10 +1237,12 @@ void OtaManager::noteOverheardReq(const uint8_t* m, uint16_t n) {
 
 void OtaManager::loop() {
   if (carrying() && !_al_serving && (int32_t)(_now_ms - _carry_touch) >= (int32_t)OTA_CARRY_HOLD_MS) {
+    skip(_fid);                      // ... and don't carry it again (the source may still be offering it)
     reset_session();                 // nobody asked for it for the whole hold: erase the carried copy
     if (_fetch) _fetch->discard();
     if (_carry_dropped < 0xFFFF) _carry_dropped++;
   }
+  if ((int32_t)(_now_ms - _recheck_at) >= 0) { _recheck_at = _now_ms + OTA_RECHECK_MS; reconsiderCatalog(); }
   alTick();                                  // autolane: ASK timeouts / retries (independent of the fetch state)
   // fire a scheduled catalog query once its jitter has elapsed (unless overhearing already suppressed it)
   if (_pq_active && (int32_t)(_now_ms - _pq_at) >= 0) {
