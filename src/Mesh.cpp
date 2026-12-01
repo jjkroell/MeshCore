@@ -132,6 +132,9 @@ void Mesh::otaLaneEnd(uint8_t why) {
   }
   MESH_DEBUG_PRINTLN("OTA lane: end (%u) after %u s", (unsigned)why, (unsigned)L.last_secs);
   L.last_end = why;
+  if (role == ota::OtaContext::Lane::SERVE && was_auto) {
+    if (why == ota::OtaContext::Lane::E_DONE) oc.serve_end_bye++; else if (why == ota::OtaContext::Lane::E_IDLE) oc.serve_end_quiet++;
+  }
   L.role = ota::OtaContext::Lane::NONE;
   L.on_air = false;
   L.pull_pending = false;
