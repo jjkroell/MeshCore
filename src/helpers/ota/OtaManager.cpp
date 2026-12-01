@@ -405,6 +405,7 @@ void OtaManager::handleAdv(const uint8_t* m, uint16_t n) {
   if (!decode_adv(m, n, a)) return;
   bool have_sid = (_seeder_id[0] | _seeder_id[1] | _seeder_id[2] | _seeder_id[3]) != 0;
   if (have_sid && memcmp(a.seeder_id, _seeder_id, 4) == 0) return;   // our own beacon, re-flooded
+  heardHome(a.seeder_id);
   if (a.n_motas == 0) return;                                        // source offers nothing
 
   int slot = -1, lru = 0;                                            // find/insert the source (LRU evict)
@@ -447,9 +448,20 @@ void OtaManager::queryAll() { for (uint8_t i = 0; i < _n_src; i++) sendQuery(_so
 
 // A catalog reply: record each mOTA (deduped by mid; distinct-source count for the UI), and if a row
 // matches our fetch interest (auto-fetch own-target, or a pending pull/want), begin fetching it.
+void OtaManager::heardHome(const uint8_t* id) {
+  if (!alHeld() || _rx_hops != 0) return;
+  if (memcmp(id, _hold_a, 4) != 0 && memcmp(id, _hold_b, 4) != 0) return;
+  _hold_until = 0;
+  if (_al_state == AL_WAIT && _al_reason == LANE_R_NEARBY) {   // ask again soon (holder gets ~15 s to INVITE)
+    uint32_t soon = _now_ms + 15000 + rngNext() % 10000;
+    if ((int32_t)(_al_next - soon) > 0) _al_next = soon;
+  }
+}
+
 void OtaManager::handleHave(const uint8_t* m, uint16_t n) {
   HaveMsg hv;
   if (!decode_have(m, n, hv)) return;
+  heardHome(hv.seeder_id);
   bool have_sid = (_seeder_id[0] | _seeder_id[1] | _seeder_id[2] | _seeder_id[3]) != 0;
   if (have_sid && memcmp(hv.seeder_id, _seeder_id, 4) == 0) return;   // our own catalog
   // PASSIVE: any overheard HAVE marks its source catalogued + cancels a pending query for it (storm
