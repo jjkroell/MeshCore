@@ -130,6 +130,16 @@ typedef bool (*ServeReadFn)(void* ctx, uint32_t off, uint8_t* buf, uint32_t len)
 #define OTA_AL_QUEUE_TTL_MS 1800000UL  // forget a waiting neighbour after 30 min
 #endif
 #ifndef OTA_AL_OFF_WAIT_MS
+#ifndef OTA_CARRY_MAX
+#define OTA_CARRY_MAX 3                  // carry: at most this many radios of OTHER hardware in a row hold one update
+#endif
+#ifndef OTA_CARRY_HOLD_MS
+#define OTA_CARRY_HOLD_MS (15UL * 60UL * 1000UL)   // carry: erase the copy this long after the last request for it
+#endif
+// HAVE row flags byte: low nibble = the manifest's flags; bits 4-5 = carry depth (how many carriers in a row,
+// counting the advertiser; 0 = held by a radio of its own board).
+static const uint8_t OTA_ROWF_DEPTH_SHIFT = 4;
+static const uint8_t OTA_ROWF_DEPTH_MASK  = 0x30;
 #define OTA_AL_OFF_WAIT_MS 600000UL    // the source can't do lanes (autolane off, no shared lane, never answers):
                                        // wait this long for a neighbour that can before fetching on the home channel
 #endif
@@ -377,6 +387,21 @@ public:
   // proofs) is sent and answered ONLY while this node is on a lane (manual `ota lane`/`ota pull … flash F,BW,…`
   // or autolane). Nothing is ever transferred over the home channel; discovery (beacons, catalogs) and the
   // lane handshake still use it. Off by default so the host tests can exercise the plain protocol.
+  // Carry (lane-only firmware): also fetch, hold and serve SIGNED updates for OTHER boards, so an update
+  // crosses radios that can't use it (T114 -> RAK -> T114). Never installed (the hw_id/base/signature checks at
+  // install refuse it anyway). At most OTA_CARRY_MAX carriers in a row; the copy is erased OTA_CARRY_HOLD_MS
+  // after the last neighbour request (or after it arrived, if nobody asks).
+  void set_carry(bool on) { _carry = on; }
+  bool carry() const { return _carry; }
+  bool carrying() const { return _fstate == COMPLETE && _fcarry; }
+  uint8_t carryDepth() const { return _fdepth; }
+  uint32_t carryTarget() const { return _fetch_desc.target_id; }
+  uint32_t carryLeftMs() const {
+    if (!carrying()) return 0;
+    uint32_t el = _now_ms - _carry_touch;
+    return el >= OTA_CARRY_HOLD_MS ? 0 : OTA_CARRY_HOLD_MS - el;
+  }
+  uint16_t carryDropped() const { return _carry_dropped; }
   void set_lane_only(bool on) { _lane_only = on; }
   bool lane_only() const { return _lane_only; }
   void set_on_lane(bool on) { _on_lane = on; }
@@ -401,6 +426,7 @@ public:
     _mf_total = 0; _mf_mask = 0; _mf_len = 0; _loop_last_mfmask = 0;
     freeLeaves(); _validate = false; _lv_retries = 0; _loop_last_lvmask = 0;
     unserveFetched();
+    _fcarry = false; _fdepth = 0;
   }
 
   FetchState fetchState() const { return _fstate; }
@@ -493,6 +519,13 @@ private:
   void*    _ctx = nullptr;
   bool     _direct = false;          // fetch: request direct frames (see set_direct)
   bool     _lane_only = false;       // see set_lane_only
+  bool     _carry = false;           // see set_carry
+  bool     _fcarry = false;          // the completed fetch is for another board (we only carry it)
+  uint8_t  _fdepth = 0;              // carry depth we advertise for it (source depth + 1)
+  uint8_t  _cand_mid[4] = {0};       // last foreign catalog row we chose to fetch, and its carry depth
+  uint8_t  _cand_depth = 0;
+  uint32_t _carry_touch = 0;         // when the carried copy arrived / was last asked for
+  uint16_t _carry_dropped = 0;       // carried copies erased after their hold
   bool     _on_lane = false;         // this node is on a lane right now (Mesh sets it)
   bool     _direct_fell_back = false;
   // Block buffer for the serve paths (handleReq) and the warm-start diff. Kept off the stack: a 2 KB block
