@@ -131,7 +131,12 @@ bool handle_ota_command(const char* command, char* reply, mesh::MainBoard& board
       unsigned age = c.session_started_ms ? (unsigned)((millis() - c.session_started_ms) / 1000) : 0;
       const char* sw = (fs == OtaManager::FAILED && c.manager.failWhy() == OtaManager::FAIL_NOFIT)
                          ? "failed: too big for this board" : state_word(fs);
-      snprintf(dl, sizeof dl, "download: %s %u/%u (%u%%) id=%s %us", sw, have, tot, pct, midhx, age);
+      if (c.manager.carrying())
+        snprintf(dl, sizeof dl, "carrying %s for %08X (depth %u, erased in %us)", midhx,
+                 (unsigned)c.manager.carryTarget(), (unsigned)c.manager.carryDepth(),
+                 (unsigned)(c.manager.carryLeftMs() / 1000));
+      else
+        snprintf(dl, sizeof dl, "download: %s %u/%u (%u%%) id=%s %us", sw, have, tot, pct, midhx, age);
     }
     const char* hw = (c.hw_id[0]) ? c.hw_id : "?";
     const char* tenv = ota_target_env_name(c.manager.target());   // env name, or "?" if not in the table

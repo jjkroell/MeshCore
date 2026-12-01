@@ -479,3 +479,68 @@ TEST(OtaAutolane, LaneOnlyServerIgnoresHomeChannelRequests) {
   EXPECT_FALSE(has_update(b));
   EXPECT_EQ(home_data, 0);
 }
+
+// ---- Carry: radios of other hardware pass an update along (lane-only firmware) ----
+namespace {
+const uint32_t OTHER_TARGET = 0x04D413FDu;   // "a RAK" next to the update's board
+LNode* add_board(uint32_t target) {
+  LNode* n = add_node(true);
+  n->m.begin(target, send_fn, n);            // re-begin as another board (keeps the rest of add_node's setup)
+  n->m.set_seeder_id(n->id);
+  n->m.set_direct_sender(direct_fn);
+  n->m.set_lane_starter(starter);
+  n->m.set_fetch_store(&n->store);
+  n->m.set_autofetch(OtaManager::AUTOFETCH_SIGNED);
+  n->m.set_lanes(&LANE_A, 1);
+  n->m.set_autolane(true);
+  n->m.set_lane_only(true); n->m.set_carry(true);
+  return n;
+}
+}  // namespace
+
+// T114 -> RAK -> T114: the RAK carries it (never installs), the far T114 gets it from the RAK. Lanes only.
+TEST(OtaAutolane, CarryAcrossOtherHardware) {
+  reset({{1}, {0, 2}, {1}});
+  LNode* a = add_board(0); LNode* r = add_board(OTHER_TARGET); LNode* c = add_board(SIM_TARGET_ID);
+  ASSERT_TRUE(a->m.serve(SIM_MOTA_2K, SIM_MOTA_2K_LEN));
+  a->m.announce();
+  run(3 * 3600000, [&] { return has_update(c); });
+  EXPECT_TRUE(has_update(c)) << "the update didn't cross the RAK";
+  EXPECT_TRUE(r->m.carrying());
+  EXPECT_EQ(r->m.carryDepth(), 1);
+  EXPECT_EQ(home_data, 0);
+  EXPECT_GT(lane_data, 0);
+}
+
+// Nobody asks: the carrier erases its copy 15 min after getting it.
+TEST(OtaAutolane, CarrierErasesAfterTheHold) {
+  reset({{1}, {0}});
+  LNode* a = add_board(0); LNode* r = add_board(OTHER_TARGET);
+  ASSERT_TRUE(a->m.serve(SIM_MOTA_2K, SIM_MOTA_2K_LEN));
+  a->m.announce();
+  run(3600000, [&] { return r->m.carrying(); });
+  ASSERT_TRUE(r->m.carrying());
+  a->m.set_autofetch(OtaManager::AUTOFETCH_OFF);
+  run(OTA_CARRY_HOLD_MS - 120000);
+  EXPECT_TRUE(r->m.carrying()) << "erased too early";
+  run(240000);
+  EXPECT_FALSE(r->m.carrying());
+  EXPECT_EQ(r->m.fetchState(), OtaManager::IDLE);
+  EXPECT_EQ(r->m.carryDropped(), 1);
+}
+
+// At most 3 carriers in a row: T114 - RAK - RAK - RAK - RAK - T114 stops at the 4th RAK.
+TEST(OtaAutolane, CarryChainStopsAfterThree) {
+  reset({{1}, {0, 2}, {1, 3}, {2, 4}, {3, 5}, {4}});
+  LNode* a = add_board(0);
+  LNode* r1 = add_board(OTHER_TARGET); LNode* r2 = add_board(OTHER_TARGET); LNode* r3 = add_board(OTHER_TARGET);
+  LNode* r4 = add_board(OTHER_TARGET); LNode* c = add_board(SIM_TARGET_ID);
+  ASSERT_TRUE(a->m.serve(SIM_MOTA_2K, SIM_MOTA_2K_LEN));
+  a->m.announce();
+  run(OTA_CARRY_HOLD_MS * 3, [&] { return r3->m.carrying() && !r1->role && !r2->role && !r3->role; });
+  EXPECT_EQ(r1->m.carryDepth(), 1); EXPECT_EQ(r2->m.carryDepth(), 2); EXPECT_EQ(r3->m.carryDepth(), 3);
+  run(OTA_CARRY_HOLD_MS / 2);
+  EXPECT_EQ(r4->m.fetchState(), OtaManager::IDLE) << "a 4th carrier picked it up";
+  EXPECT_FALSE(has_update(c));
+  EXPECT_EQ(home_data, 0);
+}

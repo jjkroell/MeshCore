@@ -101,7 +101,8 @@ void Mesh::begin() {
   _next_ota_announce = futureMillis(OTA_ANNOUNCE_BOOT_MS);    // advertise our own fw shortly after boot
   ota::ota_ctx().lane_supported = otaCanRetune();
   ota::ota_ctx().manager.set_direct_sender(Mesh::otaSendDirectAdapter);   // same ctx (this) as the mesh sender
-  ota::ota_ctx().manager.set_lane_only(true);   // transfers ONLY on a lane (manual or autolane), never the home channel
+  ota::ota_ctx().manager.set_lane_only(true);
+  ota::ota_ctx().manager.set_carry(true);       // pass other boards' updates along (never installed)   // transfers ONLY on a lane (manual or autolane), never the home channel
   ota::ota_ctx().manager.set_lane_starter(Mesh::otaLaneStartAdapter);     // autolane (off unless configured)
   ota::ota_ctx().sign_fn = Mesh::otaSignAdapter;                          // `ota sign` (USB only, manifests only)
   ota::ota_ctx().sign_ctx = this;
@@ -377,6 +378,7 @@ void Mesh::otaInstallStep() {
     } else if (!_ota_autoinstall_tried && !oc.apply_pending
                && oc.autoinstall == ota::OtaContext::AUTOINSTALL_TRUSTED
                && oc.manager.fetched_is_signed()
+               && !oc.manager.carrying()                     // another board's update: carried, never installed
                && !otaInstallHeldForSharing()) {
       _ota_autoinstall_tried = true;
       char msg[100];
