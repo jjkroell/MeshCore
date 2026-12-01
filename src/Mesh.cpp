@@ -219,9 +219,10 @@ void Mesh::otaLaneStep() {
   if (L.autolane && !L.heard && (uint32_t)(now - L.on_at) > OTA_AUTOLANE_FIRST_MS) { otaLaneEnd(LN::E_IDLE); return; }
   if (L.role == LN::FETCH) {
     if (L.bye_sent) {                                   // autolane: leave once the goodbye has been sent
-      if (_mgr->getOutboundTotal() != 0 && (uint32_t)(now - L.bye_at) < 3000) return;
+      bool tx_left = _mgr->getOutboundTotal() != 0 || _ota_raw_n != 0;   // the goodbye is a raw direct frame
+      if (tx_left && (uint32_t)(now - L.bye_at) < 3000) return;
       oc.bye_wait_ms = (uint16_t)(now - L.bye_at);
-      if (_mgr->getOutboundTotal() != 0) oc.bye_capped++;
+      if (tx_left) oc.bye_capped++;
       otaLaneEnd(L.bye_why); return;
     }
     ota::OtaManager::FetchState fs = oc.manager.fetchState();

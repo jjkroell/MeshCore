@@ -748,7 +748,16 @@ void OtaManager::inviteNext() {
 void OtaManager::lane_bye() {
   if (_al_state != AL_LANE) { bye_skip++; return; }
   bye_tx++;
-  sendLane(LANE_DONE, _al_peer, _al_mid, _lanes[_al_spec], _fstate == COMPLETE ? LANE_R_NONE : LANE_R_UNFINISHED);
+  // On the lane everything else travels as raw direct frames, and those demonstrably arrive; the goodbye used
+  // to go as a mesh flood packet and no server ever acted on it (they all went home on the quiet timer). So
+  // send it the same way as the transfer itself (fall back to a flood if direct frames aren't available).
+  LaneMsg lm;
+  lm.kind = LANE_DONE; memcpy(lm.to, _al_peer, 4); memcpy(lm.from, _seeder_id, 4); memcpy(lm.mid, _al_mid, 4);
+  lm.lane = _lanes[_al_spec]; lm.reason = _fstate == COMPLETE ? LANE_R_NONE : LANE_R_UNFINISHED;
+  uint8_t b[40];
+  uint16_t n = encode_lane(b, sizeof(b), lm);
+  if (_send_direct && n) _send_direct(_ctx, b, n, false);
+  else emit(b, n, true);
 }
 
 // The Mesh adapter calls this once an AUTOMATIC lane is over and the radio is home again.
