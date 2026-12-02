@@ -32,8 +32,18 @@ void Mesh::otaSendAdapter(void* ctx, const uint8_t* msg, uint16_t len, bool /*fl
   if (!p) return;
   // Lane-only: updates only move between direct neighbours, so every OTA packet (beacon, catalog, lane
   // handshake) goes out ZERO-HOP — a direct-route packet with an empty path, which no node relays.
-  if (ota::ota_ctx().manager.lane_only()) m->sendOtaZeroHop(p);
+  if (ota::ota_ctx().manager.lane_only()) m->sendOtaZeroHop(p, m->otaLaneTurnaround());
   else m->sendOtaFlood(p);
+}
+
+// On a lane, a reply sent the instant a request ends can arrive before the requester's radio is back in
+// receive (SF5/500 kHz preambles last ~1 ms). A fast server (Faketec) lost every manifest to a T114 this way;
+// slower servers got away with it. So on a lane, wait OTA_LANE_TURNAROUND_MS after the last packet heard.
+uint32_t Mesh::otaLaneTurnaround() const {
+  const ota::OtaContext& oc = ota::ota_ctx();
+  if (!oc.lane.on_air) return 0;
+  uint32_t since = _ms->getMillis() - oc.lane.last_rx;
+  return since >= OTA_LANE_TURNAROUND_MS ? 0 : OTA_LANE_TURNAROUND_MS - since;
 }
 
 // Direct frames (fast lane): queue one OTA message as a raw [0xF2][0x00][msg] frame. The Dispatcher sends it
@@ -53,6 +63,7 @@ void Mesh::otaSendDirectAdapter(void* ctx, const uint8_t* msg, uint16_t len, boo
 
 int Mesh::takeRawOutbound(uint8_t* raw, int cap) {
   if (_ota_raw_n == 0) return 0;
+  if (otaLaneTurnaround() != 0) return 0;   // let the requester get back to receive first (asked again next pass)
   uint8_t slot = _ota_raw_head;
   int len = _ota_raw_len[slot];
   _ota_raw_head = (uint8_t)((_ota_raw_head + 1) % OTA_RAW_QUEUE);
