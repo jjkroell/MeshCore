@@ -613,7 +613,8 @@ void reboot(LNode* n, uint32_t target) {
   n->m.set_lane_only(true); n->m.set_carry(true);
   n->m.set_clock(CLK);
   n->role = 0; n->pend_role = 0; n->ch = 0; n->was_complete = false; n->announce_at = 0;
-  n->m.bootResume();
+  n->m.bootResume();                          // Mesh: first tick re-adopts what is staged...
+  ASSERT_TRUE(n->m.serve(MOTA_VEC, MOTA_VEC_LEN));   // ...then the announce step serves our own firmware
 }
 }  // namespace
 
@@ -629,6 +630,7 @@ TEST(OtaAutolane, CarrierKeepsItsCopyAcrossAReboot) {
   run(600000);
   reboot(r, OTHER_TARGET);
   EXPECT_TRUE(r->m.carrying()) << "the carrier dropped its copy at boot";
+  EXPECT_EQ(r->m.servedCount(), 2) << "own firmware + the carried copy should both be offered";
   EXPECT_GT(r->m.carryLeftMs(), OTA_CARRY_HOLD_MS - 60000) << "hold didn't restart";
   c->m.set_autofetch(OtaManager::AUTOFETCH_SIGNED);
   run(3600000, [&] { return has_update(c); });
