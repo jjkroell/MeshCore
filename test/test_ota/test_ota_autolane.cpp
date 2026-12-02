@@ -744,7 +744,7 @@ TEST(OtaAutolane, CarrierReoffersToANeighbourThatRebooted) {
   a->m.set_autofetch(OtaManager::AUTOFETCH_OFF);
   run(120000);
   reboot(c, SIM_TARGET_ID);                    // autofetch on now, but it knows no sources
-  c->m.set_clock(CLK); c->m.announce();        // Mesh: boot beacon
+  c->m.set_clock(CLK); c->m.announce();        // Mesh: the lane-only boot hello
   run(OTA_CARRY_HOLD_MS - 300000, [&] { return has_update(c); });
   EXPECT_TRUE(has_update(c)) << "the carrier never re-offered to the rebooted neighbour";
   EXPECT_EQ(home_data, 0);
