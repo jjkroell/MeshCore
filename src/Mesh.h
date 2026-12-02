@@ -9,6 +9,9 @@
   #ifndef OTA_LANE_TURNAROUND_MS
   #define OTA_LANE_TURNAROUND_MS 20   // on a lane, don't transmit until this long after the last packet heard
   #endif
+  #ifndef OTA_LANE_FRAME_GAP_MS
+  #define OTA_LANE_FRAME_GAP_MS 8     // on a lane, leave this long between our own back-to-back data frames
+  #endif
   #ifndef OTA_TX_PRIORITY
   #define OTA_TX_PRIORITY 250
   #endif
