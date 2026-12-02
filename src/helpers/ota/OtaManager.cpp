@@ -30,7 +30,7 @@ bool OtaManager::serve(const uint8_t* mota, uint32_t len) {
   _view0.read = nullptr; _view0.read_ctx = nullptr;                    // payload is contiguous _view0.m.payload
   _view0.scratch = _scratch; _view0.scratch_sz = sizeof(_scratch);     // <=1024 blocks (RAM .mota is small)
   _view0.valid = true;
-  registerSelfEntry();
+  refresh_sources();   // rebuild: slot 0 = our fw, then anything already served (a carried copy re-adopted at boot)
   return true;
 }
 
@@ -46,7 +46,7 @@ bool OtaManager::serve_self(const uint8_t* manifest, uint16_t mfl, const uint8_t
   _view0.mfl = mfl; _view0.read = read; _view0.read_ctx = ctx;
   _view0.scratch = proof_scratch; _view0.scratch_sz = proof_scratch_sz;   // sized for our (large) image
   _view0.valid = true;
-  registerSelfEntry();
+  refresh_sources();   // rebuild: slot 0 = our fw, then anything already served (a carried copy re-adopted at boot)
   return true;
 }
 
