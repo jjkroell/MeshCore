@@ -448,19 +448,24 @@ void OtaManager::queryAll() { for (uint8_t i = 0; i < _n_src; i++) sendQuery(_so
 
 void OtaManager::reconsiderCatalog() {
   if (_autofetch == AUTOFETCH_OFF && !_have_desired_mid && !_desired_target) return;
-  if (_fstate != IDLE && _fstate != FAILED) return;
+  // Holding another board's update only to pass it on must not keep us off our OWN update: re-check for it.
+  bool carry_held = _fstate == COMPLETE && carrying();
+  if (_fstate != IDLE && _fstate != FAILED && !carry_held) return;
   if (_al_state != AL_IDLE || _al_serving) return;
-  for (uint8_t i = 0; i < _n_cat; i++) {
-    const CatRow& c = _catalog[i];
-    if ((uint32_t)(_now_ms - c.last_ms) > OTA_RECHECK_MAX_AGE_MS) continue;
-    if (!wantRow(c.mid, c.target_id, c.codec, c.flags)) continue;
-    for (uint8_t k = 0; k < c.n_seeders; k++) {
-      if (!sourceDirect(c.seeders[k])) continue;
-      if (c.target_id != _target) {
-        memcpy(_cand_mid, c.mid, 4); _cand_depth = (uint8_t)((c.flags & OTA_ROWF_DEPTH_MASK) >> OTA_ROWF_DEPTH_SHIFT);
+  for (uint8_t pass = 0; pass < 2; pass++) {       // our own update first, then anything to carry
+    for (uint8_t i = 0; i < _n_cat; i++) {
+      const CatRow& c = _catalog[i];
+      if ((c.target_id == _target) != (pass == 0)) continue;
+      if ((uint32_t)(_now_ms - c.last_ms) > OTA_RECHECK_MAX_AGE_MS) continue;
+      if (!wantRow(c.mid, c.target_id, c.codec, c.flags)) continue;
+      for (uint8_t k = 0; k < c.n_seeders; k++) {
+        if (!sourceDirect(c.seeders[k])) continue;
+        if (c.target_id != _target) {
+          memcpy(_cand_mid, c.mid, 4); _cand_depth = (uint8_t)((c.flags & OTA_ROWF_DEPTH_MASK) >> OTA_ROWF_DEPTH_SHIFT);
+        }
+        considerFetch(c.mid, c.target_id, c.seeders[k], true);
+        return;
       }
-      considerFetch(c.mid, c.target_id, c.seeders[k], true);
-      return;
     }
   }
 }
@@ -521,11 +526,22 @@ void OtaManager::handleHave(const uint8_t* m, uint16_t n) {
     CatRow& c = _catalog[slot];
     c.target_id = target; c.fw_version = fwver; c.codec = codec; c.flags = flags; c.last_ms = _now_ms;
     if (have_count > c.have_max) c.have_max = have_count;             // best-known progress among sources
-    if (wantRow(mid, target, codec, flags)) {
-      if (target != _target) {   // carry: remember how deep in a carry chain this copy already is
-        memcpy(_cand_mid, mid, 4); _cand_depth = (uint8_t)((flags & OTA_ROWF_DEPTH_MASK) >> OTA_ROWF_DEPTH_SHIFT);
+  }
+  // Our own update first: a source listing another board's update ahead of ours must not tie up our one
+  // fetch slot with a carry while our own update sits right there in the same list.
+  for (uint8_t pass = 0; pass < 2; pass++) {
+    for (uint8_t r = 0; r < hv.n_rows && hv.rows; r++) {
+      const uint8_t* row = hv.rows + (uint32_t)r * OTA_HAVE_ROW_BYTES;
+      const uint8_t* mid = row;
+      uint32_t target = rd_u32le(row + 4);
+      uint8_t codec = row[12], flags = row[13];
+      if ((target == _target) != (pass == 0)) continue;
+      if (wantRow(mid, target, codec, flags)) {
+        if (target != _target) {   // carry: remember how deep in a carry chain this copy already is
+          memcpy(_cand_mid, mid, 4); _cand_depth = (uint8_t)((flags & OTA_ROWF_DEPTH_MASK) >> OTA_ROWF_DEPTH_SHIFT);
+        }
+        considerFetch(mid, target, hv.seeder_id, src_direct);
       }
-      considerFetch(mid, target, hv.seeder_id, src_direct);
     }
   }
 }
