@@ -23,6 +23,17 @@ void OtaStoreFlashNrf52::flush_page(uint32_t page_idx, const uint8_t* buf) {
   flash_nrf5x_flush();
 }
 
+// Open a payload page for writing: start from what flash holds, NOT a blank page. After a reboot (reopen)
+// every page is opened afresh, and pages written before the last checkpoint already hold verified blocks
+// whose leaves are marked present - a blank start erased them at the next flush while their leaves stayed
+// "present". Bench 2026-12-02: a T114 resumed a 30-block delta after a reboot, reported it complete, served
+// 4 bad blocks no one could verify, and would have installed it. Bytes past the container stay 0xFF.
+void OtaStoreFlashNrf52::load_page(uint32_t page_idx) {
+  uint32_t base = page_idx * PG;
+  memcpy(_pay_page, (const void*)(uintptr_t)(_write_start + base), PG);
+  if (base + PG > _total) memset(_pay_page + (_total > base ? _total - base : 0), 0xFF, base + PG - (_total > base ? _total : base));
+}
+
 void OtaStoreFlashNrf52::flush_pay() {
   if (_pay_idx != 0) flush_page(_pay_idx, _pay_page);   // _pay_idx 0 == no payload page open
 }
@@ -49,7 +60,7 @@ uint8_t* OtaStoreFlashNrf52::write_slot(uint32_t pos) {
   if (pos >= _total - 5)     return _trailer + (pos - (_total - 5));
   uint32_t page = pos / PG;
   if (page == 0)             return _meta_page + pos;
-  if (page > _pay_idx) { flush_pay(); _pay_idx = page; memset(_pay_page, 0xFF, PG); }  // advance, fresh page
+  if (page > _pay_idx) { flush_pay(); _pay_idx = page; load_page(page); }   // advance: start from flash
   if (page == _pay_idx)      return _pay_page + (pos - page * PG);
   return nullptr;                                                      // page < _pay_idx: already flushed
 }

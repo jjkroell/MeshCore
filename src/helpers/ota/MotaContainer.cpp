@@ -72,6 +72,23 @@ bool mota_check_root(const MotaManifest& m) {
   return memcmp(root, m.merkle_root, 4) == 0;
 }
 
+// Every payload block hashes to its leaf. mota_check_root only proves the leaves are the right ones; this
+// proves the bytes behind them are. (A delta's image hash can only be checked after it's applied - in
+// place, on nRF52 - so for a delta this is the last chance to catch a corrupt payload before patching.)
+bool mota_check_payload_leaves(const MotaManifest& m) {
+  if (!m.leaves || !m.payload || m.block_count == 0) return false;
+  uint32_t bs = m.block_size();
+  for (uint32_t i = 0; i < m.block_count; i++) {
+    uint32_t off = i * bs;
+    if (off >= m.payload_size) return false;
+    uint32_t len = m.payload_size - off < bs ? m.payload_size - off : bs;
+    uint8_t leaf[4];
+    merkle_leaf(leaf, m.payload + off, len);
+    if (memcmp(leaf, m.leaves + i * 4, 4) != 0) return false;
+  }
+  return true;
+}
+
 bool mota_check_image_hash_full(const MotaManifest& m) {
   if (!m.is_full() || !m.payload || !m.image_hash) return false;
   uint8_t h[32];
