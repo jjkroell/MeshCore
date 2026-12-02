@@ -135,8 +135,12 @@ bool handle_ota_command(const char* command, char* reply, mesh::MainBoard& board
         snprintf(dl, sizeof dl, "carrying %s for %08X (depth %u, erased in %us)", midhx,
                  (unsigned)c.manager.carryTarget(), (unsigned)c.manager.carryDepth(),
                  (unsigned)(c.manager.carryLeftMs() / 1000));
-      else
-        snprintf(dl, sizeof dl, "download: %s %u/%u (%u%%) id=%s %us", sw, have, tot, pct, midhx, age);
+      else {
+        int k = snprintf(dl, sizeof dl, "download: %s %u/%u (%u%%) id=%s %us", sw, have, tot, pct, midhx, age);
+        // blocks that failed their hash check after being stored and were fetched again (a store that lost data)
+        if (c.manager.badBlocks() && k > 0 && k < (int)sizeof dl - 12)
+          snprintf(dl + k, sizeof dl - k, " bad:%u", (unsigned)c.manager.badBlocks());
+      }
     }
     const char* hw = (c.hw_id[0]) ? c.hw_id : "?";
     const char* tenv = ota_target_env_name(c.manager.target());   // env name, or "?" if not in the table
@@ -401,7 +405,11 @@ bool handle_ota_command(const char* command, char* reply, mesh::MainBoard& board
       }
       uint8_t r = m.alLastReason();
       if (r && r < 8 && n < 130) n += snprintf(reply + n, 160 - n, " (%s)", RS[r]);
-      if (m.alNextInMs() && n < 140) n += snprintf(reply + n, 160 - n, " %us", (unsigned)(m.alNextInMs() / 1000));
+      // Waiting out a neighbour's lane (or a busy holder): we try again as soon as that lane ends, so the
+      // time left is only the longest it can take.
+      bool early = st == OtaManager::AL_WAIT && (r == LANE_R_NEARBY || r == LANE_R_BUSY);
+      if (m.alNextInMs() && n < 136) n += snprintf(reply + n, 160 - n, early ? " up to %us" : " %us",
+                                                   (unsigned)(m.alNextInMs() / 1000));
       if (m.alHeld() && n < 135) n += snprintf(reply + n, 160 - n, " | hold %us", (unsigned)(m.alHoldLeftMs() / 1000));
       if (n < 125) n += snprintf(reply + n, 160 - n, " | done:%u served:%u", (unsigned)m.lanesFetched(), (unsigned)m.lanesServed());
       if (m.laneQueueLen() && n < 150) snprintf(reply + n, 160 - n, " q:%u", (unsigned)m.laneQueueLen());
