@@ -666,6 +666,8 @@ void OtaManager::alTry() {
   // Already got it another way (a manual `ota pull`, or another neighbour's lane) while this plan waited:
   // drop the plan instead of asking for a lane for an update we hold.
   if (_fstate == COMPLETE && memcmp(_fid, _al_mid, 4) == 0) { alReset(); _al_reason = LANE_R_NONE; return; }
+  // ...or it has been ruled out meanwhile (built for another base): drop the plan, never re-ask for it
+  if (!_have_desired_mid && !_desired_target && skipped(_al_mid)) { alReset(); _al_reason = LANE_R_NONE; return; }
   if (_al_serving) { alWait(30000, LANE_R_BUSY); return; }                      // we're on a lane ourselves
   if (!laneWindowOpen()) { alWait(60000, LANE_R_WINDOW); return; }              // re-check every minute
   if (alHeld()) { alWait(_hold_until - _now_ms + 2000 + rngNext() % 8000, LANE_R_NEARBY); return; }
@@ -676,10 +678,12 @@ void OtaManager::alTry() {
 // The neighbour can't (or won't ever) do a lane for this update: fetch it the normal way.
 void OtaManager::alFallback() {
   if (_fstate == COMPLETE && memcmp(_fid, _al_mid, 4) == 0) { alReset(); _al_reason = LANE_R_NONE; return; }   // already have it
-  if (_lane_only) {   // never fall back to the home channel: forget who said no and ask again after the wait
+  if (_lane_only) {   // never fall back to the home channel: the wait is over, forget who said no and ask again
+    // now (it may have turned autolane on meanwhile, or say it no longer has the update, which ends the plan).
+    // A second full wait here kept a radio tied to a stale plan for ~20 min, ignoring everything else.
     if (memcmp(_al_bad_mid, _al_mid, 4) == 0) _al_n_bad = 0;
     _al_tries = 0; _al_rounds = 0; _al_spec = 0;
-    alWait(OTA_AL_OFF_WAIT_MS, LANE_R_OFF);
+    alTry();
     return;
   }
   memcpy(_nolane_mid, _al_mid, 4); memcpy(_nolane_peer, _al_peer, 4); _nolane_set = true;
@@ -861,6 +865,8 @@ void OtaManager::on_lane_end(uint8_t role, bool fetch_complete) {
   if (_al_state != AL_LANE) return;
   sendLane(LANE_DONE, _al_peer, _al_mid, _lanes[_al_spec], fetch_complete ? LANE_R_NONE : LANE_R_UNFINISHED);
   if (fetch_complete) { _al_n_fetched++; alReset(); _al_reason = LANE_R_NONE; return; }
+  // Dropped at its manifest for good (a delta built for another base): don't come back for it.
+  if (!_have_desired_mid && !_desired_target && skipped(_al_mid)) { alReset(); _al_reason = LANE_R_NONE; return; }
   // Not finished: stop here rather than crawl on over the home channel. What's staged is kept, so the next
   // lane resumes it (startFetch -> resumeStaged).
   if (_fstate == FETCHING || _fstate == WANT_MANIFEST || _fstate == WANT_LEAVES) reset_session();
