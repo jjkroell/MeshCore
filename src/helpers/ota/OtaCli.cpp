@@ -609,7 +609,8 @@ bool handle_ota_command(const char* command, char* reply, mesh::MainBoard& board
               af == OtaManager::AUTOFETCH_ANY ? "any" : af == OtaManager::AUTOFETCH_SIGNED ? "signed" : "off",
               c.autoinstall == OtaContext::AUTOINSTALL_TRUSTED ? "trusted" : "off",
               (unsigned)c.manager.checkpoint_blocks(), (unsigned)c.manager.advert_mins(),
-              (unsigned)c.manager.max_hops(), (unsigned)c.allow.count());
+              (unsigned)(c.lane.on_air ? c.lane.saved_hops : c.manager.max_hops()),   // a lane holds hops at 0
+              (unsigned)c.allow.count());
     }
 
   // ---- trusted signer allowlist (security config; persisted): `ota key add|rm <hex>` / `ota key` lists ----
