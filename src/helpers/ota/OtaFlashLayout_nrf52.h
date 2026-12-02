@@ -10,10 +10,24 @@
 
 #include <stdint.h>
 
+// The app starts where the SoftDevice ends: 0x26000 on S140 6.1.1 (RAK4631, T114, ProMicro) and 0x27000
+// on S140 7.3.0 (XIAO nRF52840, Wio Tracker L1, SenseCAP Solar, T1000-E). tools/mota/pio_endf.py defines
+// MOTA_NRF52_SD_END from the FLASH ORIGIN of the board's linker script, which is what places the image.
+// (Not from nrf_sdm.h: some 7.3.0 boards compile against the 6.1.1 SoftDevice headers.) The bootloader
+// uses its own DFU_BANK_0_REGION_START the same way. Native tests may define it; otherwise 6.1.1.
+#if defined(NRF52_PLATFORM) && !defined(MOTA_NRF52_SD_END)
+  #error "MOTA_NRF52_SD_END not set: wire post:tools/mota/pio_endf.py into this env (it reads the linker script)"
+#endif
+#ifndef MOTA_NRF52_SD_END
+  #define MOTA_NRF52_SD_END 0x00026000u
+#endif
+
 namespace mesh {
 namespace ota {
 
-static const uint32_t MOTA_NRF52_APP_BASE   = 0x00026000u;  // S140 end (== CODE_REGION_1_START)
+static const uint32_t MOTA_NRF52_APP_BASE   = MOTA_NRF52_SD_END;  // S140 end (== CODE_REGION_1_START)
+static_assert(MOTA_NRF52_APP_BASE == 0x00026000u || MOTA_NRF52_APP_BASE == 0x00027000u,
+              "unexpected SoftDevice size: only S140 6.1.1 and 7.3.0 layouts are known to work");
 // Staging ceiling: the lowest filesystem region above the app. RAK4631 companion builds use the
 // extrafs ldscript with ExtraFS at 0xD4000..0xED000 (and InternalFS at 0xED000), while the repeater
 // uses the default ldscript (InternalFS at 0xED000, 0xD4000..0xED000 free). 0xD4000 is the safe
@@ -25,9 +39,10 @@ static const uint8_t  GPREGRET_OTA_APPLY    = 0x6Au;        // distinct from DFU
 
 // In-place patches are built with --inplace-memory = this (the apply workspace, from APP_BASE up).
 // It must hold the new image (~520 KB) yet leave the staged mota room below FS_START: workspace ends
-// at APP_BASE+this = 0xBE000, leaving 0xBE000..0xD4000 (~88 KB) for the staged delta. The bootloader
+// at APP_BASE+this = 0xBE000 (0xBF000 on S140 7.3.0), leaving ~88 KB (~84 KB) for the staged delta. motatool's
+// --inplace-memory default is this same window size, so one delta recipe serves both layouts. The bootloader
 // also bounds writes to < the (scanned) mota start, so a mis-sized memory still fails safe.
-static const uint32_t MOTA_NRF52_INPLACE_MEMORY = 0x00098000u;  // 608 KB (APP_BASE .. 0xBE000)
+static const uint32_t MOTA_NRF52_INPLACE_MEMORY = 0x00098000u;  // 608 KB (APP_BASE .. 0xBE000 / 0xBF000)
 
 // Bootloader flash region (nRF52840: 39 KB ending just below the CF2/MBR-params pages). The app scans
 // this for the bootloader capability marker (OtaBlInfo.h) to know whether THIS device's bootloader can
@@ -48,15 +63,15 @@ static_assert(MOTA_NRF52_APP_BASE + MOTA_NRF52_INPLACE_MEMORY <= MOTA_NRF52_FS_S
               "in-place apply workspace must end at or below the staging ceiling");
 
 // Largest staged container an IN-PLACE apply can use: the bootloader's apply workspace ends at
-// APP_BASE + INPLACE_MEMORY (0xBE000) and its very first erase is the top page of that window, so a .mota
-// staged below 0xBE000 makes the apply refuse (fail-safe, old fw keeps running) — but only AFTER the whole
-// transfer. 0xD4000 - 0xBE000 = 0x16000 = 90,112 B.
+// APP_BASE + INPLACE_MEMORY (0xBE000, or 0xBF000 on S140 7.3.0) and its very first erase is the top page of that window, so a .mota
+// staged below that makes the apply refuse (fail-safe, old fw keeps running) — but only AFTER the whole
+// transfer. 0xD4000 - 0xBE000 = 0x16000 = 90,112 B on S140 6.1.1; 0xD4000 - 0xBF000 = 86,016 B on 7.3.0.
 static const uint32_t MOTA_NRF52_INPLACE_STAGE_MAX =
     MOTA_NRF52_FS_START - (MOTA_NRF52_APP_BASE + MOTA_NRF52_INPLACE_MEMORY);
 
 // Can a fetched `.mota` of this shape be applied on nRF52 at all? Called from the manifest (before any
 // block is fetched). total = the whole container (header + manifest + leaves + payload + trailer).
-inline bool mota_nrf52_fetch_fits(bool is_full, uint32_t total_size) {
+static inline bool mota_nrf52_fetch_fits(bool is_full, uint32_t total_size) {
   if (is_full) return false;                              // single-slot: no room to stage a full image
   return total_size >= 13 && total_size <= MOTA_NRF52_INPLACE_STAGE_MAX;
 }
@@ -68,7 +83,7 @@ inline bool mota_nrf52_fetch_fits(bool is_full, uint32_t total_size) {
 // Returns false (and leaves out_start untouched) if it does not fit. This is the SINGLE place the FS
 // ceiling + app-collision bounds are enforced; begin()/reopen() both go through it. Pure — no flash I/O —
 // so it is unit-tested natively in test/test_ota/test_ota_flashplan.cpp.
-inline bool mota_nrf52_stage_plan(uint32_t total_size, uint32_t app_end, uint32_t& out_start) {
+static inline bool mota_nrf52_stage_plan(uint32_t total_size, uint32_t app_end, uint32_t& out_start) {
   const uint32_t capacity = MOTA_NRF52_FS_START - MOTA_NRF52_APP_BASE;
   if (total_size < 13 || total_size > capacity) return false;   // 13 = header(8)+trailer(5); must fit below FS
   uint32_t start = (MOTA_NRF52_FS_START - total_size) & ~(MOTA_NRF52_FLASH_PAGE - 1);   // bottom-align down

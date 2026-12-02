@@ -149,8 +149,38 @@ def _append_endf_hex(source, target, env):        # Intel-HEX path (nRF52: app f
           f"target={ident.target_id:#010x} hw='{ident.hw_id}' fw={ident.fw_version:#010x})")
 
 
+def _nrf52_app_base():
+    """FLASH ORIGIN of this env's linker script = where the app (and so the OTA apply window) starts:
+    0x26000 on S140 6.1.1 boards, 0x27000 on S140 7.3.0 boards. Taken from the linker script rather than
+    the SoftDevice headers because some 7.3.0 boards (Wio Tracker L1, XIAO) still compile against the
+    6.1.1 headers; the linker script is what actually places the image."""
+    import re
+    ld = env.GetProjectOption("board_build.ldscript", "") or env.get("LDSCRIPT_PATH", "")  # noqa: F821
+    if not ld:
+        return None
+    path = ld if os.path.isabs(ld) else os.path.join(env["PROJECT_DIR"], ld)  # noqa: F821
+    try:
+        text = open(path).read()
+    except OSError:
+        return None
+    m = re.search(r"FLASH\s*\([^)]*\)\s*:\s*ORIGIN\s*=\s*(0x[0-9A-Fa-f]+)", text)
+    return int(m.group(1), 16) if m else None
+
+
 if _ota_enabled():
     if _is_nrf52():
+        base = _nrf52_app_base()
+        if base is None:
+            sys.stderr.write("EndF: can't read FLASH ORIGIN from the linker script; OTA layout unknown\n")
+            env.Exit(1)  # noqa: F821
+        defs = [("MOTA_NRF52_SD_END", f"0x{base:05X}u")]
+        env.Append(CPPDEFINES=defs)  # noqa: F821   (libraries built after this point)
+        try:                         # a post: script runs after the project's own build env was cloned
+            Import("projenv")        # noqa: F821
+            projenv.Append(CPPDEFINES=defs)  # noqa: F821
+        except Exception:
+            pass
+        print(f"EndF: nRF52 app base 0x{base:05X} (from the linker script)")
         env.AddPostAction("$BUILD_DIR/${PROGNAME}.hex", _append_endf_hex)  # noqa: F821
     else:
         env.AddPostAction("$BUILD_DIR/${PROGNAME}.bin", _append_endf)      # noqa: F821
