@@ -739,7 +739,7 @@ void OtaManager::alTick() {
     alWait(OTA_AL_BACKOFF_MS + rngNext() % OTA_AL_BACKOFF_MS, LANE_R_NONE);
   } else if (_al_state == AL_WAIT && (int32_t)(_now_ms - _al_next) >= 0) {
     // waited for a lane-capable neighbour after this source said it can't: fetch the normal way after all
-    if (_al_reason == LANE_R_OFF && alBad(_al_mid, _al_peer)) { alFallback(); return; }
+    if ((_al_reason == LANE_R_OFF || _al_reason == LANE_R_NOLANE) && alBad(_al_mid, _al_peer)) { alFallback(); return; }
     alTry();
   }
 }
@@ -840,7 +840,9 @@ void OtaManager::handleLane(const uint8_t* m, uint16_t n) {
         // fall through: none of our lanes is on its list
       case LANE_R_OFF:                                             // it can't do a lane with us: try another
         alMarkBad();                                               // neighbour, or wait a while for one
-        if (!alSwitchToAlt()) alWait(OTA_AL_OFF_WAIT_MS, LANE_R_OFF);
+        // (keep the real reason for `ota autolane`: "no shared lane" sends the owner to the lane lists,
+        // "autolane off" to the other radio's switch)
+        if (!alSwitchToAlt()) alWait(OTA_AL_OFF_WAIT_MS, lm.reason == LANE_R_NOLANE ? LANE_R_NOLANE : LANE_R_OFF);
         break;
       case LANE_R_NOTHAVE: alReset(); _al_reason = LANE_R_NOTHAVE; break;
       case LANE_R_WINDOW: alWait(600000UL + rngNext() % 300000UL, LANE_R_WINDOW); break;
