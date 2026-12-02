@@ -284,6 +284,26 @@ TEST(OtaAutolane, TriesTheNextApprovedLane) {
   EXPECT_EQ(a->lanes_used[0], LANE_A.f_khz);
 }
 
+// No lane in common (bench T9): nothing moves, and `ota autolane` says why - "no shared lane", not
+// "autolane off" (the source's autolane IS on).
+TEST(OtaAutolane, NoSharedLaneSaysSo) {
+  reset({{1}, {0}});
+  LNode* a = add_node(false, true, {LANE_A});
+  LNode* b = add_node(true, true, {LANE_B});
+  b->m.set_lane_only(true);
+  ASSERT_TRUE(a->m.serve(SIM_MOTA_2K, SIM_MOTA_2K_LEN));
+  a->m.announce();
+  run(120000);
+  EXPECT_FALSE(has_update(b));
+  EXPECT_TRUE(a->lanes_used.empty() && b->lanes_used.empty());
+  EXPECT_EQ(b->m.alState(), (uint8_t)OtaManager::AL_WAIT);
+  EXPECT_EQ(b->m.alLastReason(), (uint8_t)LANE_R_NOLANE);
+  run(3 * 3600000UL);                                      // hours later: still nothing, never on the air
+  EXPECT_FALSE(has_update(b));
+  EXPECT_TRUE(a->lanes_used.empty() && b->lanes_used.empty());
+  EXPECT_EQ(home_data, 0);
+}
+
 // A neighbour with autolane off answers "off": fall back to the normal home-channel fetch at once.
 TEST(OtaAutolane, FallsBackWhenNeighbourHasAutolaneOff) {
   reset({{1}, {0}});
