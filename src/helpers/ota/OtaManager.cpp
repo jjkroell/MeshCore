@@ -1022,6 +1022,11 @@ void OtaManager::diffStep() {
   _fstate = FETCHING; armFirstReqHold(); requestMissing();
 }
 
+void OtaManager::bootResume() {
+  if (_fstate != IDLE || !resumeStaged(nullptr)) return;
+  if (_fstate == COMPLETE && !carrying()) reset_session();
+}
+
 bool OtaManager::resumeStaged(const uint8_t* want_mid) {
   if (!_fetch || _fstate == FETCHING || _fstate == WANT_MANIFEST) return false;
   if (!_fetch->reopen()) return false;                  // nothing persisted in the store

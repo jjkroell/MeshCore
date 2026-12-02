@@ -286,16 +286,13 @@ void Mesh::loop() {
   }
   otaLaneStep();   // fast lane: retune / come home (no-op unless `ota pull ... F,BW,SF,CR` or `ota lane`)
   if (millisHasNowPassed(_next_ota_tick)) {
-    // one-shot on first tick: resume an interrupted fetch left staged in flash before a reboot. Only adopt
-    // a PARTIAL container (continue fetching the holes); a COMPLETE one is left for manual/auto-install,
-    // not re-adopted at boot. requestMissing() (inside resumeStaged) drives the rest via REQ/DATA.
+    // one-shot on first tick: re-adopt what was staged in flash before a reboot. A PARTIAL container keeps
+    // fetching the holes; a COMPLETE one for this board is left for manual/auto-install, not re-adopted;
+    // a COMPLETE carried one (another board's) is served again. See OtaManager::bootResume.
     if (!_ota_resumed) {
       _ota_resumed = true;
-      ota::OtaContext& oc = ota::ota_ctx();
-      if (oc.manager.fetchState() == ota::OtaManager::IDLE && oc.manager.resumeStaged(nullptr)
-          && oc.manager.fetchState() == ota::OtaManager::COMPLETE) {
-        oc.manager.reset_session();        // don't auto-adopt a complete staged container on boot
-      }
+      ota::ota_ctx().manager.set_clock(_ms->getMillis());   // the carry hold restarts from now
+      ota::ota_ctx().manager.bootResume();   // partial: keep fetching; ours complete: set aside; carried: serve again
     }
     ota::ota_ctx().manager.set_clock(_ms->getMillis());   // for discovery jitter/ages + the pending-query timer
     ota::ota_ctx().manager.set_wallclock(_rtc->getCurrentTime());   // autolane time window

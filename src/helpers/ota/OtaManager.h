@@ -256,6 +256,10 @@ public:
   // stored manifest, recomputes geometry, counts present blocks, and continues FETCHING the holes (or goes
   // straight to COMPLETE if all blocks are present). Returns true if it adopted a staged container.
   bool resumeStaged(const uint8_t* want_mid);
+  // Once at boot: re-adopt what is staged in flash. A partial container resumes fetching. A complete one for
+  // OUR board is set aside (left for `ota install` / auto-install, never adopted just because we rebooted);
+  // a complete CARRIED one (another board's, never installed) is served again with a fresh hold.
+  void bootResume();
 
   // Manual cross-target override (decision: deliberate role switch, e.g. companion -> repeater on the
   // same hardware). Normally a node only auto-fetches its OWN target_id; `want(T)` makes it accept an

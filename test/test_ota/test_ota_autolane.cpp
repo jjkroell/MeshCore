@@ -7,6 +7,7 @@
 #include <cstring>
 #include <functional>
 #include <memory>
+#include <new>
 #include <vector>
 
 #include "helpers/ota/OtaStore.h"
@@ -593,4 +594,55 @@ TEST(OtaAutolane, ErasedCarryIsNotFetchedAgain) {
   run(2 * 3600000);
   EXPECT_FALSE(r->m.carrying()) << "carried the same update again";
   EXPECT_EQ(r->m.carryDropped(), 1);
+}
+
+// A carrier that reboots keeps carrying: its copy is still in flash, so boot re-adopts it, serves it again
+// and restarts the hold. A T114 that only hears the carrier still gets the update after the reboot.
+// (A complete update for the radio's OWN board is still not adopted at boot: no install just from a reboot.)
+namespace {
+void reboot(LNode* n, uint32_t target) {
+  n->m.~OtaManager(); new (&n->m) OtaManager();
+  n->m.begin(target, send_fn, n);
+  n->m.set_seeder_id(n->id);
+  n->m.set_direct_sender(direct_fn);
+  n->m.set_lane_starter(starter);
+  n->m.set_fetch_store(&n->store);
+  n->m.set_autofetch(OtaManager::AUTOFETCH_SIGNED);
+  n->m.set_lanes(&LANE_A, 1);
+  n->m.set_autolane(true);
+  n->m.set_lane_only(true); n->m.set_carry(true);
+  n->m.set_clock(CLK);
+  n->role = 0; n->pend_role = 0; n->ch = 0; n->was_complete = false; n->announce_at = 0;
+  n->m.bootResume();
+}
+}  // namespace
+
+TEST(OtaAutolane, CarrierKeepsItsCopyAcrossAReboot) {
+  reset({{1}, {0, 2}, {1}});
+  LNode* a = add_board(0); LNode* r = add_board(OTHER_TARGET); LNode* c = add_board(SIM_TARGET_ID);
+  c->m.set_autofetch(OtaManager::AUTOFETCH_OFF);
+  ASSERT_TRUE(a->m.serve(SIM_MOTA_2K, SIM_MOTA_2K_LEN));
+  a->m.announce();
+  run(3600000, [&] { return r->m.carrying() && !r->role; });
+  ASSERT_TRUE(r->m.carrying());
+  a->m.set_autofetch(OtaManager::AUTOFETCH_OFF);
+  run(600000);
+  reboot(r, OTHER_TARGET);
+  EXPECT_TRUE(r->m.carrying()) << "the carrier dropped its copy at boot";
+  EXPECT_GT(r->m.carryLeftMs(), OTA_CARRY_HOLD_MS - 60000) << "hold didn't restart";
+  c->m.set_autofetch(OtaManager::AUTOFETCH_SIGNED);
+  run(3600000, [&] { return has_update(c); });
+  EXPECT_TRUE(has_update(c)) << "the far T114 never got it after the carrier rebooted";
+  EXPECT_EQ(home_data, 0);
+}
+
+TEST(OtaAutolane, OwnUpdateNotAdoptedAtBoot) {
+  reset({{1}, {0}});
+  LNode* a = add_board(0); LNode* b = add_board(SIM_TARGET_ID);
+  ASSERT_TRUE(a->m.serve(SIM_MOTA_2K, SIM_MOTA_2K_LEN));
+  a->m.announce();
+  run(3600000, [&] { return has_update(b) && !b->role; });
+  ASSERT_TRUE(has_update(b));
+  reboot(b, SIM_TARGET_ID);
+  EXPECT_EQ(b->m.fetchState(), OtaManager::IDLE) << "a complete update for this board was adopted at boot";
 }
