@@ -6,6 +6,9 @@
   #include "helpers/ota/OtaLaneSpec.h"   // ota::LaneSpec (autolane starter signature)
   // OTA-over-LoRa: lowest TX priority (selected only after all real traffic). The hop limit is runtime-
   // tunable (OtaManager::max_hops(), `ota config hops`); the default lives in OtaManager.h.
+  #ifndef OTA_LANE_TURNAROUND_MS
+  #define OTA_LANE_TURNAROUND_MS 20   // on a lane, don't transmit until this long after the last packet heard
+  #endif
   #ifndef OTA_TX_PRIORITY
   #define OTA_TX_PRIORITY 250
   #endif
@@ -193,6 +196,7 @@ protected:
   bool onRecvRaw(const uint8_t* raw, int len) override;
   bool hasRawOutbound() const override { return _ota_raw_n != 0; }
   int  takeRawOutbound(uint8_t* raw, int cap) override;
+  uint32_t otaLaneTurnaround() const;   // ms still to wait before transmitting on a lane (0 = go)
 #ifndef OTA_RAW_QUEUE
 #define OTA_RAW_QUEUE 10     // direct frames queued at once: one 2 KB block (9 slices) + 1 spare. ~2.5 KB RAM
 #endif
