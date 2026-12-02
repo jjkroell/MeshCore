@@ -142,8 +142,12 @@ typedef bool (*ServeReadFn)(void* ctx, uint32_t off, uint8_t* buf, uint32_t len)
 // carry: a neighbour beacons only at boot, on `ota announce` or once a day, so a beacon means it may have just
 // rebooted and forgotten us. A carrier answers with its own beacon (jittered) at most once per this gap.
 #define OTA_REOFFER_GAP_MS (5UL * 60UL * 1000UL)
-#define OTA_REOFFER_MIN_MS 3000UL
-#define OTA_REOFFER_SPREAD_MS 9000UL
+// It answers twice: the first beacon often meets the boot traffic (the radio's own node advert and its relays;
+// bench: lost 1 of 1), the second goes out once that has died down.
+#define OTA_REOFFER_MIN_MS 5000UL
+#define OTA_REOFFER_SPREAD_MS 10000UL
+#define OTA_REOFFER_AGAIN_MS 25000UL
+#define OTA_REOFFER_AGAIN_SPREAD_MS 20000UL
 #ifndef OTA_CARRY_HOLD_MS
 #define OTA_CARRY_HOLD_MS (15UL * 60UL * 1000UL)   // carry: erase the copy this long after the last request for it
 #endif
@@ -565,6 +569,7 @@ private:
   uint32_t _reoffer_at = 0;          // carry: answer a neighbour's beacon with ours at this time (0 = none)
   uint32_t _reoffer_last = 0;        // ... when we last did (at most one per OTA_REOFFER_GAP_MS)
   bool     _reoffered = false;       // ... we have answered at least once (so _reoffer_last means something)
+  bool     _reoffer_again = false;   // ... the pending one is the second of the pair
   uint32_t _carry_touch = 0;         // when the carried copy arrived / was last asked for
   uint16_t _carry_dropped = 0;       // carried copies erased after their hold
   uint32_t _recheck_at = 0;          // next reconsiderCatalog()
