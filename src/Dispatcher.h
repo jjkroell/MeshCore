@@ -137,6 +137,7 @@ protected:
   // A packet/frame is on air right now. It has already left the outbound queue, so getOutboundTotal()==0
   // does NOT mean "all sent": retuning or rebooting now cuts it off mid-transmission.
   bool txInFlight() const { return outbound != NULL || raw_outbound; }
+  unsigned long raw_done_at = 0;   // when the last raw frame finished on air (OTA lane frame pacing)
   PacketManager* _mgr;
   Radio* _radio;
   MillisecondClock* _ms;

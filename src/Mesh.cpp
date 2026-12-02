@@ -64,6 +64,10 @@ void Mesh::otaSendDirectAdapter(void* ctx, const uint8_t* msg, uint16_t len, boo
 int Mesh::takeRawOutbound(uint8_t* raw, int cap) {
   if (_ota_raw_n == 0) return 0;
   if (otaLaneTurnaround() != 0) return 0;   // let the requester get back to receive first (asked again next pass)
+  // ...and between our own frames: after each frame the receiver reads it out and restarts receive. A fast
+  // sender's next frame otherwise starts before that, and at SF5 the preamble is over in ~0.5 ms: a Faketec
+  // lost ~45% of its frames to a T114 this way (SF7 and slower were unaffected).
+  if (raw_done_at && (uint32_t)(_ms->getMillis() - raw_done_at) < (uint32_t)OTA_LANE_FRAME_GAP_MS) return 0;
   uint8_t slot = _ota_raw_head;
   int len = _ota_raw_len[slot];
   _ota_raw_head = (uint8_t)((_ota_raw_head + 1) % OTA_RAW_QUEUE);

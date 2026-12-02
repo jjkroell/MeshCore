@@ -98,6 +98,7 @@ void Dispatcher::loop() {
       }
       _radio->onSendFinished();
       raw_outbound = false;
+      raw_done_at = _ms->getMillis();
       next_agc_reset_time = futureMillis(getAGCResetInterval());
     } else {
       return;  // can't do any more radio activity until the send completes or times out
