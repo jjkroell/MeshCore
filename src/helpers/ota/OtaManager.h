@@ -480,6 +480,9 @@ public:
     uint32_t have_max;                     // best block-count any source reported (== total when a full copy exists)
     uint32_t last_ms;
   };
+  uint32_t badBlocks() const { return _bad_blocks; }
+  bool blockPresentForTest(uint32_t i) const { return _fetch && i < _fbc && blockPresent(i); }
+  uint32_t payloadOffsetForTest() const { return _fpoff; }
   uint8_t catalogCount() const { return _n_cat; }
   const CatRow* catalogRow(uint8_t i) const { return i < _n_cat ? &_catalog[i] : nullptr; }
   uint8_t sourceCount() const { return _n_src; }   // distinct OTA sources (beacon senders) heard
@@ -495,6 +498,7 @@ private:
   void alFallback();                                // neighbour can't do lanes: normal home-channel fetch
   bool alBad(const uint8_t* mid, const uint8_t* peer) const;   // this source said it can't do a lane for mid
   void alMarkBad();                                 // ...the one we're negotiating with (_al_peer for _al_mid)
+  uint32_t dropBadBlocks();                         // re-hash stored blocks vs leaves; clear + count bad ones
   bool alSwitchToAlt();                             // another direct neighbour offers _al_mid: ask it instead
   void alReset() { _al_state = AL_IDLE; _al_tries = 0; _al_rounds = 0; _al_spec = 0; }
   void sendLane(uint8_t kind, const uint8_t* to, const uint8_t* mid, const LaneSpec& l, uint8_t reason);
@@ -594,6 +598,7 @@ private:
   uint32_t   _loop_last_have = 0;              // for stall detection in loop()
   uint32_t   _stall_reqs = 0;                  // stall-driven re-requests this session (stallRetries())
   uint8_t    _fail_why = FAIL_NONE;
+  uint32_t   _bad_blocks = 0;            // stored blocks that later failed their leaf (re-fetched)
   // swarm load-spreading (so 50 fetchers don't all hammer the seeder for the same block in lockstep)
   uint32_t   _rng = 0;                         // per-node LCG state (seeded from seeder_id^fid)
   uint32_t   _req_hold_at = 0;                 // _now_ms before which we hold the first REQ (startup jitter)

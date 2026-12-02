@@ -50,6 +50,7 @@ class OtaStoreFlashNrf52 : public OtaStore {
   // opens/advances the sliding payload page and returns nullptr if `pos` is in an already-flushed page.
   const uint8_t* read_slot(uint32_t pos) const;
   uint8_t* write_slot(uint32_t pos);
+  void load_page(uint32_t page_idx);   // open a payload page from flash (keeps pre-reboot blocks)
   void flush_pay();                 // commit _pay_page to flash (erase + program, one page)
   void flush_page(uint32_t page_idx, const uint8_t* buf);   // write a full page to flash
 
