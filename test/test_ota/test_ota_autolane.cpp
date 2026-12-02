@@ -750,6 +750,27 @@ TEST(OtaAutolane, CarrierReoffersToANeighbourThatRebooted) {
   EXPECT_EQ(home_data, 0);
 }
 
+// The first re-offer is lost in the boot traffic (bench: the rebooted radio heard none of it); the second
+// beacon, sent once the air has quietened, still gets the update to it.
+TEST(OtaAutolane, SecondReofferCoversALostFirst) {
+  reset({{1}, {0, 2}, {1}});
+  LNode* a = add_board(0); LNode* r = add_board(OTHER_TARGET); LNode* c = add_board(SIM_TARGET_ID);
+  c->m.set_autofetch(OtaManager::AUTOFETCH_OFF);
+  ASSERT_TRUE(a->m.serve(SIM_MOTA_2K, SIM_MOTA_2K_LEN));
+  a->m.announce();
+  run(3600000, [&] { return r->m.carrying() && !r->role; });
+  ASSERT_TRUE(r->m.carrying());
+  a->m.set_autofetch(OtaManager::AUTOFETCH_OFF);
+  run(120000);
+  reboot(c, SIM_TARGET_ID);
+  int lost = 0;
+  DROP = [&](const QMsg& q) { return q.from == 1 && q.to == 2 && !q.b.empty() && q.b[0] == OTA_ADV && lost++ == 0; };
+  c->m.set_clock(CLK); c->m.announce();
+  run(OTA_CARRY_HOLD_MS - 300000, [&] { return has_update(c); });
+  EXPECT_EQ(lost, 2) << "the carrier didn't send a second re-offer";
+  EXPECT_TRUE(has_update(c)) << "the second re-offer didn't get the update to the rebooted neighbour";
+}
+
 // Two carriers side by side answer each other's beacons once, not back and forth.
 TEST(OtaAutolane, CarriersDontEchoBeacons) {
   reset({{1}, {0, 2}, {1}});
@@ -764,7 +785,7 @@ TEST(OtaAutolane, CarriersDontEchoBeacons) {
   r->m.set_clock(CLK); r->m.announce();
   run(240000);
   DROP = nullptr;
-  EXPECT_LE(beacons, 6) << "carriers kept answering each other's beacons";
+  EXPECT_LE(beacons, 10) << "carriers kept answering each other's beacons";
 }
 
 TEST(OtaAutolane, OwnUpdateNotAdoptedAtBoot) {

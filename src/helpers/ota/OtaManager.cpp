@@ -1357,8 +1357,17 @@ void OtaManager::loop() {
   if ((int32_t)(_now_ms - _recheck_at) >= 0) { _recheck_at = _now_ms + OTA_RECHECK_MS; reconsiderCatalog(); }
   alTick();                                  // autolane: ASK timeouts / retries (independent of the fetch state)
   if (_reoffer_at && (int32_t)(_now_ms - _reoffer_at) >= 0 && !_on_lane) {   // carry: answer a neighbour's beacon
-    _reoffer_at = 0; _reoffer_last = _now_ms; _reoffered = true;
-    if (carrying()) { announce(); if (reoffer_tx < 0xFFFF) reoffer_tx++; }
+    bool second = _reoffer_again;
+    _reoffer_at = 0; _reoffer_again = false;
+    if (!second) { _reoffer_last = _now_ms; _reoffered = true; }
+    if (carrying()) {
+      announce(); if (reoffer_tx < 0xFFFF) reoffer_tx++;
+      if (!second) {                           // once more after the boot traffic has died down
+        _reoffer_at = _now_ms + OTA_REOFFER_AGAIN_MS + rngNext() % OTA_REOFFER_AGAIN_SPREAD_MS;
+        if (!_reoffer_at) _reoffer_at = 1;
+        _reoffer_again = true;
+      }
+    }
   }
   // fire a scheduled catalog query once its jitter has elapsed (unless overhearing already suppressed it)
   if (_pq_active && (int32_t)(_now_ms - _pq_at) >= 0) {
