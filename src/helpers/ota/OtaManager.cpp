@@ -422,6 +422,15 @@ void OtaManager::handleAdv(const uint8_t* m, uint16_t n) {
   if (changed) s.have_catalog = false;
   if (_rx_hops == 0) { s.direct = true; s.direct_ms = _now_ms; }   // its own beacon, heard directly
 
+  // We hold another board's update and a neighbour just beaconed (boot, `ota announce` or its daily beacon):
+  // it may have rebooted and forgotten what we offer, and our own beacon won't come again for up to a day.
+  // Answer once with ours (jittered; at most one per OTA_REOFFER_GAP_MS so two carriers can't ping-pong).
+  if (_rx_hops == 0 && carrying() && !_reoffer_at
+      && (!_reoffered || (uint32_t)(_now_ms - _reoffer_last) >= OTA_REOFFER_GAP_MS)) {
+    _reoffer_at = _now_ms + OTA_REOFFER_MIN_MS + rngNext() % OTA_REOFFER_SPREAD_MS;
+    if (!_reoffer_at) _reoffer_at = 1;
+  }
+
   // interested = auto-fetch enabled, or a manual pull/want is pending. (Browsing queries via queryAll().)
   bool interested = (_autofetch != AUTOFETCH_OFF) || _have_desired_mid || _desired_target;
   if (interested && !s.have_catalog) scheduleQuery(a.seeder_id, a.set_digest);  // jittered + suppressible
@@ -1345,6 +1354,10 @@ void OtaManager::loop() {
   }
   if ((int32_t)(_now_ms - _recheck_at) >= 0) { _recheck_at = _now_ms + OTA_RECHECK_MS; reconsiderCatalog(); }
   alTick();                                  // autolane: ASK timeouts / retries (independent of the fetch state)
+  if (_reoffer_at && (int32_t)(_now_ms - _reoffer_at) >= 0 && !_on_lane) {   // carry: answer a neighbour's beacon
+    _reoffer_at = 0; _reoffer_last = _now_ms; _reoffered = true;
+    if (carrying()) announce();
+  }
   // fire a scheduled catalog query once its jitter has elapsed (unless overhearing already suppressed it)
   if (_pq_active && (int32_t)(_now_ms - _pq_at) >= 0) {
     _pq_active = false;
