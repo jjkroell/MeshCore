@@ -139,6 +139,11 @@ typedef bool (*ServeReadFn)(void* ctx, uint32_t off, uint8_t* buf, uint32_t len)
 #ifndef OTA_CARRY_MAX
 #define OTA_CARRY_MAX 3                  // carry: at most this many radios of OTHER hardware in a row hold one update
 #endif
+// carry: a neighbour beacons only at boot, on `ota announce` or once a day, so a beacon means it may have just
+// rebooted and forgotten us. A carrier answers with its own beacon (jittered) at most once per this gap.
+#define OTA_REOFFER_GAP_MS (5UL * 60UL * 1000UL)
+#define OTA_REOFFER_MIN_MS 3000UL
+#define OTA_REOFFER_SPREAD_MS 9000UL
 #ifndef OTA_CARRY_HOLD_MS
 #define OTA_CARRY_HOLD_MS (15UL * 60UL * 1000UL)   // carry: erase the copy this long after the last request for it
 #endif
@@ -557,6 +562,9 @@ private:
   uint8_t  _fdepth = 0;              // carry depth we advertise for it (source depth + 1)
   uint8_t  _cand_mid[4] = {0};       // last foreign catalog row we chose to fetch, and its carry depth
   uint8_t  _cand_depth = 0;
+  uint32_t _reoffer_at = 0;          // carry: answer a neighbour's beacon with ours at this time (0 = none)
+  uint32_t _reoffer_last = 0;        // ... when we last did (at most one per OTA_REOFFER_GAP_MS)
+  bool     _reoffered = false;       // ... we have answered at least once (so _reoffer_last means something)
   uint32_t _carry_touch = 0;         // when the carried copy arrived / was last asked for
   uint16_t _carry_dropped = 0;       // carried copies erased after their hold
   uint32_t _recheck_at = 0;          // next reconsiderCatalog()

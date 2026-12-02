@@ -731,6 +731,42 @@ TEST(OtaAutolane, CarrierKeepsItsCopyAcrossAReboot) {
   EXPECT_EQ(home_data, 0);
 }
 
+// A neighbour reboots and forgets what its neighbours offer. The carrier hears its boot beacon and answers with
+// its own, so the rebooted radio asks for the list and fetches (it would otherwise wait for the daily beacon).
+TEST(OtaAutolane, CarrierReoffersToANeighbourThatRebooted) {
+  reset({{1}, {0, 2}, {1}});
+  LNode* a = add_board(0); LNode* r = add_board(OTHER_TARGET); LNode* c = add_board(SIM_TARGET_ID);
+  c->m.set_autofetch(OtaManager::AUTOFETCH_OFF);
+  ASSERT_TRUE(a->m.serve(SIM_MOTA_2K, SIM_MOTA_2K_LEN));
+  a->m.announce();
+  run(3600000, [&] { return r->m.carrying() && !r->role; });
+  ASSERT_TRUE(r->m.carrying());
+  a->m.set_autofetch(OtaManager::AUTOFETCH_OFF);
+  run(120000);
+  reboot(c, SIM_TARGET_ID);                    // autofetch on now, but it knows no sources
+  c->m.set_clock(CLK); c->m.announce();        // Mesh: boot beacon
+  run(OTA_CARRY_HOLD_MS - 300000, [&] { return has_update(c); });
+  EXPECT_TRUE(has_update(c)) << "the carrier never re-offered to the rebooted neighbour";
+  EXPECT_EQ(home_data, 0);
+}
+
+// Two carriers side by side answer each other's beacons once, not back and forth.
+TEST(OtaAutolane, CarriersDontEchoBeacons) {
+  reset({{1}, {0, 2}, {1}});
+  LNode* a = add_board(0); LNode* r = add_board(OTHER_TARGET); LNode* r2 = add_board(OTHER_TARGET);
+  ASSERT_TRUE(a->m.serve(SIM_MOTA_2K, SIM_MOTA_2K_LEN));
+  a->m.announce();
+  run(3600000, [&] { return r->m.carrying() && r2->m.carrying() && !r->role && !r2->role; });
+  ASSERT_TRUE(r->m.carrying() && r2->m.carrying());
+  run(60000);
+  int beacons = 0;                             // beacon deliveries (one per neighbour that hears it)
+  DROP = [&](const QMsg& q) { if (!q.b.empty() && q.b[0] == OTA_ADV) beacons++; return false; };
+  r->m.set_clock(CLK); r->m.announce();
+  run(240000);
+  DROP = nullptr;
+  EXPECT_LE(beacons, 6) << "carriers kept answering each other's beacons";
+}
+
 TEST(OtaAutolane, OwnUpdateNotAdoptedAtBoot) {
   reset({{1}, {0}});
   LNode* a = add_board(0); LNode* b = add_board(SIM_TARGET_ID);
