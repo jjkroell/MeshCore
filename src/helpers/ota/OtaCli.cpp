@@ -379,10 +379,12 @@ bool handle_ota_command(const char* command, char* reply, mesh::MainBoard& board
     OtaManager& m = c.manager;
     if (strcmp(rest, "bye") == 0) {                   // goodbye (LANE_DONE) diagnostics
       static const char* const WHY[] = {"-", "not serving", "other peer", "other id"};
-      snprintf(reply, 160, "bye: sent %u skip %u wait %ums cap %u | DONE rx %u ok %u miss %s | floods %u | serve ends: bye %u quiet %u",
+      snprintf(reply, 160, "bye: sent %u skip %u wait %ums cap %u | DONE rx %u ok %u miss %s | floods %u | serve ends: bye %u quiet %u"
+               " | adv tx %u rx %u reoffer %u",
                (unsigned)m.bye_tx, (unsigned)m.bye_skip, (unsigned)c.bye_wait_ms, (unsigned)c.bye_capped,
                (unsigned)m.done_rx, (unsigned)m.done_ok, WHY[m.done_why < 4 ? m.done_why : 0], (unsigned)c.lane_flood_rx,
-               (unsigned)c.serve_end_bye, (unsigned)c.serve_end_quiet);
+               (unsigned)c.serve_end_bye, (unsigned)c.serve_end_quiet,
+               (unsigned)m.adv_tx, (unsigned)m.adv_rx, (unsigned)m.reoffer_tx);
     } else if (strcmp(rest, "lanes") != 0) {
       static const char* const ST[] = {"idle", "asking", "waiting", "on lane"};
       static const char* const RS[] = {"", "busy", "window", "no shared lane", "doesn't have it", "autolane off",
