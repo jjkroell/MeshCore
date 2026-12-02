@@ -267,8 +267,11 @@ protected:
     def("repeat", repeat);
     def("room", room);
     def("power", power);
-    def("custom", custom);
+    // "ota" BEFORE "custom": 1.17.x's parser aborts at the empty "custom:{}" 1.18 writes and drops every key
+    // after it. With ota first, a 1.18 -> 1.17 OTA rollback keeps its signer keys, autofetch and lanes (it
+    // lost all of them on the bench - a rolled-back repeater could no longer be updated over the air).
     def("ota", ota);
+    def("custom", custom);
   }
 
 public:
