@@ -148,6 +148,20 @@ def main():
     lines.append(f"static const uint32_t SIM_MOTA_2K_LEN = {len(sim2k_blob)};")
     lines.append(f"static const uint32_t SIM_MOTA_2K_BLOCKS = {sm2k.block_count};")
 
+    # The same shape for ANOTHER board (target 0x04D413FD, "a RAK"): a radio that is offered both its own
+    # update and another board's in the same list. Own random stream, so the vectors above stay identical.
+    rngo = random.Random(4096)
+    simo_fw = bytes(rngo.getrandbits(8) for _ in range(7000))
+    simo_image, _ = ml.ensure_endf(simo_fw)
+    smo = ml.build_manifest(target_id=0x04D413FD, fw_version=ml.pack_version("3.0.0"),
+                            image_size=len(simo_image), payload=simo_image, block_size=2048,
+                            image_hash=ml.mh32(simo_image), codec_id=ml.CODEC_FULL,
+                            is_full=True, sign_priv=sim_priv)
+    simo_blob = ml.build_container(smo, simo_image)
+    lines.append("// 2 KB-block signed .mota for another board (target 0x04D413FD)")
+    lines.append(_carr("SIM_MOTA_2K_OTHER", simo_blob))
+    lines.append(f"static const uint32_t SIM_MOTA_2K_OTHER_LEN = {len(simo_blob)};")
+
     # detools sequential+crle delta vector: base image, the real detools 0.53.0 patch, and the
     # expected target image. The native test applies DT_PATCH to DT_BASE with the *vendored detools
     # C decoder* (src/helpers/ota/detools) and must reproduce DT_TARGET byte-for-byte -- proving the
