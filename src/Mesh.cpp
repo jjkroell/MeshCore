@@ -388,6 +388,9 @@ void Mesh::otaInstallStep() {
     _ota_was_complete = complete;
     if (!complete) {
       _ota_autoinstall_tried = false;
+      if (_ota_auto_refused && oc.manager.fetchState() != ota::OtaManager::IDLE) {   // a new download: the
+        _ota_auto_refused = false; oc.install_msg[0] = 0;                              // old refusal is history
+      }
     } else if (!_ota_autoinstall_tried && !oc.apply_pending
                && oc.autoinstall == ota::OtaContext::AUTOINSTALL_TRUSTED
                && oc.manager.fetched_is_signed()
@@ -395,7 +398,18 @@ void Mesh::otaInstallStep() {
                && !otaInstallHeldForSharing()) {
       _ota_autoinstall_tried = true;
       char msg[100];
-      oc.apply_fetched(msg);   // arms + sets apply_pending only if signed & allowlisted; refused otherwise
+      if (!oc.apply_fetched(msg)) {   // arms + sets apply_pending only if signed & allowlisted; refused otherwise
+        // This copy can never be installed here (signer not trusted, built for another base or board...). It
+        // was offered to the neighbours for the whole share hold already, like a carried copy: say why in
+        // `ota status`, drop it, and don't fetch it again (until a reboot, or a manual pull).
+        snprintf(oc.install_msg, sizeof(oc.install_msg), "%s", msg);
+        _ota_auto_refused = true;
+        uint8_t mid[4]; memcpy(mid, oc.manager.fetchManifestId(), 4);
+        oc.manager.skip(mid);
+        oc.manager.reset_session();
+        oc.fetch_store.discard();
+        oc.session_started_ms = 0;
+      }
     }
   }
 }
