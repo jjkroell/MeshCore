@@ -335,7 +335,11 @@ void Mesh::loop() {
     if (!oc.serving) oc.serving = ota::ota_serve_self(oc, 0);   // self-serve set up once (answers queries)
     bool share_beacon = lane_only && share && _ota_share_beacons > 0;
     if (!share) _ota_share_beacons = 0;
-    if (_ota_announce_now || in_burst || share_beacon || (mins != 0 && (!lane_only || share))) {
+    // Lane-only and fetching: ONE beacon at boot as a hello. A neighbour holding an update answers with its own
+    // beacon (OtaManager::handleAdv), so a radio that rebooted learns of it now instead of at that neighbour's
+    // next beacon (up to a day away).
+    bool boot_hello = lane_only && _ota_announce_count == 0 && oc.manager.autofetch() != ota::OtaManager::AUTOFETCH_OFF;
+    if (_ota_announce_now || in_burst || share_beacon || boot_hello || (mins != 0 && (!lane_only || share))) {
       _ota_announce_now = false;
       oc.manager.announce();
       if (_ota_announce_count < 250) _ota_announce_count++;
