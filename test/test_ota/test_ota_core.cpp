@@ -98,6 +98,29 @@ TEST(OtaParse, RejectsTooManyBlocks) {
   EXPECT_EQ(mm.block_count, 65535u);
 }
 
+// The leaves can be right while the bytes behind them aren't (a staging store that lost a page across a
+// reboot - bench 2026-12-02): the root check alone passes, the payload check must not.
+TEST(OtaMerkle, PayloadCheckCatchesBytesThatDontMatchTheirLeaf) {
+  std::vector<uint8_t> v(MOTA_VEC, MOTA_VEC + MOTA_VEC_LEN);
+  MotaManifest m;
+  ASSERT_TRUE(mota_parse(v.data(), (uint32_t)v.size(), m));
+  EXPECT_TRUE(mota_check_payload_leaves(m));
+  uint32_t last = (m.block_count - 1) * m.block_size();
+  for (uint32_t at : {0u, last, m.payload_size - 1}) {
+    std::vector<uint8_t> c = v;
+    MotaManifest mc;
+    ASSERT_TRUE(mota_parse(c.data(), (uint32_t)c.size(), mc));
+    const_cast<uint8_t*>(mc.payload)[at] ^= 0x01;
+    EXPECT_TRUE(mota_check_root(mc)) << "leaves untouched: the root check still passes";
+    EXPECT_FALSE(mota_check_payload_leaves(mc)) << "flipped payload byte " << at << " not caught";
+  }
+  std::vector<uint8_t> blank = v;                     // a whole block erased to 0xFF (what the store did)
+  MotaManifest mb;
+  ASSERT_TRUE(mota_parse(blank.data(), (uint32_t)blank.size(), mb));
+  memset(const_cast<uint8_t*>(mb.payload), 0xFF, m.block_size() < m.payload_size ? m.block_size() : m.payload_size);
+  EXPECT_FALSE(mota_check_payload_leaves(mb));
+}
+
 TEST(OtaMerkle, RootMatchesVectorAndLeaves) {
   MotaManifest m;
   ASSERT_TRUE(mota_parse(MOTA_VEC, MOTA_VEC_LEN, m));

@@ -1114,6 +1114,9 @@ bool OtaManager::resumeStaged(const uint8_t* want_mid) {
   uint32_t payload_off = leaves_off + bc * 4;
   if ((uint64_t)payload_off + m.payload_size + 5 != total) return false;   // geometry must match the header
 
+  // The trailer is held in RAM until finalize, so a container staged before a reboot has none in flash yet:
+  // write it again (it's a constant).
+  if (!_fetch->write(total - 5, MOTA_TRAILER, 5)) return false;
   memcpy(_fid, m.merkle_root, 4);
   memcpy(_froot, m.merkle_root, 4);
   _fflags = m.flags;
@@ -1125,6 +1128,7 @@ bool OtaManager::resumeStaged(const uint8_t* want_mid) {
   _loop_last_have = 0; _loop_last_mask = 0;
   OTA_DBG("OTA: RESUME have=%u/%u total=%u\n", (unsigned)_have, (unsigned)bc, (unsigned)total);
 
+  if (_have >= bc) dropBadBlocks();                   // a bad stored block -> _have drops: fetched below
   if (_have >= bc) {                                  // already complete -> verify root + finalize
     if (bc * 4 <= sizeof(_scratch) && _fetch->read(_floff, _scratch, bc * 4)) {
       uint8_t root[4]; merkle_root(root, _scratch, bc);
@@ -1214,6 +1218,7 @@ void OtaManager::handleProof(const uint8_t* m, uint16_t n) {
   // cadence is runtime-tunable via `ota config checkpoint <N>` (0 = never)
   if (_checkpoint_blocks && _have % _checkpoint_blocks == 0) _fetch->checkpoint();
   if (_have < _fbc) { requestMissing(); return; }            // next block
+  if (dropBadBlocks()) { requestMissing(); return; }         // a stored block doesn't match its leaf: refetch
   // all blocks present -> final root cross-check + finalize
   if (_fbc * 4 <= sizeof(_scratch) && _fetch->read(_floff, _scratch, _fbc * 4)) {
     uint8_t root[4]; merkle_root(root, _scratch, _fbc);
@@ -1223,6 +1228,30 @@ void OtaManager::handleProof(const uint8_t* m, uint16_t n) {
   }
   if (_fstate == COMPLETE) { _fetch->finalize(); serveFetched(); }   // commit + re-seed (epidemic spread)
   OTA_DBG("OTA: transfer %s\n", _fstate == COMPLETE ? "COMPLETE" : "FAILED(root)");
+}
+
+// Every leaf is present: re-hash each stored block against its leaf before calling the copy complete. A
+// block whose bytes don't match (a store that lost data - e.g. across a reboot) gets its leaf cleared so it
+// is fetched again; a corrupt copy is never served, re-seeded or installed. Returns how many were bad.
+uint32_t OtaManager::dropBadBlocks() {
+  static const uint8_t none[4] = {0xFF, 0xFF, 0xFF, 0xFF};
+  uint32_t bad = 0;
+  clearReassembly();                                  // _reasm_buf is free: use it to read each block
+  for (uint32_t i = 0; i < _fbc; i++) {
+    uint32_t blen = blockLen(i);
+    uint8_t want[4], got[4];
+    if (!_fetch->read(_floff + i * 4, want, 4) || !_fetch->read(_fpoff + i * _fbs, _reasm_buf, blen)) continue;
+    merkle_leaf(got, _reasm_buf, blen);
+    if (memcmp(got, want, 4) == 0) continue;
+    _fetch->write(_floff + i * 4, none, 4);           // "missing" again
+    bad++;
+  }
+  if (bad) {
+    _have = _have > bad ? _have - bad : 0;
+    _bad_blocks += bad;
+    OTA_DBG("OTA: %u stored block(s) failed their leaf: fetching them again\n", (unsigned)bad);
+  }
+  return bad;
 }
 
 void OtaManager::requestMissing() {

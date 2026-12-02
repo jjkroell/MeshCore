@@ -503,6 +503,31 @@ TEST(OtaAutolane, RefusedSoAskTheNextSourceInTheSameRow) {
   EXPECT_LT(CLK - t0, 90000u) << "C waited instead of asking A";
 }
 
+// A store that silently loses a block's bytes after verifying it (the nRF52 staging store did, across a
+// reboot): the fetcher must notice at the end, fetch that block again, and only then call the copy complete.
+TEST(OtaAutolane, StoredBlockThatGoesBadIsFetchedAgain) {
+  reset({{1}, {0}});
+  LNode* a = add_node(false); LNode* b = add_node(true);
+  ASSERT_TRUE(a->m.serve(SIM_MOTA_2K, SIM_MOTA_2K_LEN));
+  a->m.announce();
+  bool spoiled = false;
+  // spoil the first stored block's bytes once, mid-transfer (its leaf stays "present")
+  DROP = [&](const QMsg&) {
+    if (spoiled || b->m.fetchState() != OtaManager::FETCHING) return false;
+    for (uint32_t i = 0; i < SIM_MOTA_2K_BLOCKS; i++) {
+      if (!b->m.blockPresentForTest(i)) continue;
+      uint8_t junk[16]; memset(junk, 0xFF, sizeof(junk));
+      b->store.write(b->m.payloadOffsetForTest() + i * 2048u, junk, sizeof(junk));
+      spoiled = true; break;
+    }
+    return false;
+  };
+  run(3600000, [&] { return has_update(b) && !b->role && !a->role; });
+  ASSERT_TRUE(spoiled) << "test never got to spoil a block";
+  EXPECT_TRUE(has_update(b)) << "copy must end byte-identical to the source";
+  EXPECT_EQ(b->m.badBlocks(), 1u);
+}
+
 // ---- Lane-only (what the firmware runs): no transfer ever crosses the home channel ----
 
 // Source has autolane off: the fetcher keeps waiting and asking; it never falls back to the home channel.
