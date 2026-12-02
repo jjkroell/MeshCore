@@ -212,6 +212,7 @@ protected:
   uint8_t       _ota_announce_count = 0;  // adverts sent so far (boot burst before settling to daily)
   bool          _ota_resumed = false;     // one-shot: resumed an interrupted fetch staged in flash on boot
   bool          _ota_autoinstall_tried = false;  // attempted auto-install for the current COMPLETE fetch
+  bool          _ota_auto_refused = false;       // install_msg holds an auto-install refusal (cleared by the next download)
   bool          _ota_was_complete = false;       // fetch state was COMPLETE last loop (edge detection)
   unsigned long _ota_complete_at = 0;            // when the current fetch completed
   bool          _ota_announce_now = false;       // send the next beacon even if periodic beacons are off
