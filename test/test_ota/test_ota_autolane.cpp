@@ -648,3 +648,64 @@ TEST(OtaAutolane, OwnUpdateNotAdoptedAtBoot) {
   reboot(b, SIM_TARGET_ID);
   EXPECT_EQ(b->m.fetchState(), OtaManager::IDLE) << "a complete update for this board was adopted at boot";
 }
+
+// ---- a radio offered its own update AND another board's: its own comes first ----
+namespace {
+class RamFolder : public mesh::ota::MotaSource {
+public:
+  void add(const uint8_t* buf, uint32_t len) { if (_n < 4) { _buf[_n] = buf; _len[_n] = len; _n++; } }
+  uint8_t count() override { return _n; }
+  bool describe(uint8_t idx, mesh::ota::MotaDesc& d) override {
+    if (idx >= _n) return false;
+    MotaManifest m;
+    if (!mota_parse(_buf[idx], _len[idx], m)) return false;
+    memcpy(d.mid, m.merkle_root, 4);
+    d.target_id = m.target_id; d.fw_version = m.fw_version; d.codec_id = m.codec_id; d.flags = m.flags;
+    d.total_size = _len[idx]; d.leaves_off = (uint32_t)(m.leaves - _buf[idx]); d.block_count = m.block_count;
+    d.payload_off = (uint32_t)(m.payload - _buf[idx]); d.payload_size = m.payload_size;
+    return true;
+  }
+  bool read(uint8_t idx, uint32_t off, uint8_t* out, uint32_t len) override {
+    if (idx >= _n || (uint64_t)off + len > _len[idx]) return false;
+    memcpy(out, _buf[idx] + off, len);
+    return true;
+  }
+private:
+  const uint8_t* _buf[4] = {nullptr}; uint32_t _len[4] = {0}; uint8_t _n = 0;
+};
+}  // namespace
+
+// The desk lists a RAK update ahead of the T114's own: the T114 fetches its own, not a copy to carry.
+TEST(OtaAutolane, OwnUpdateBeforeCarryInTheSameList) {
+  reset({{1}, {0}});
+  LNode* a = add_board(0); LNode* c = add_board(SIM_TARGET_ID);
+  static RamFolder f; f = RamFolder();
+  f.add(SIM_MOTA_2K_OTHER, SIM_MOTA_2K_OTHER_LEN); f.add(SIM_MOTA_2K, SIM_MOTA_2K_LEN);
+  ASSERT_TRUE(a->m.add_source(&f));
+  a->m.announce();
+  bool ever = false;
+  run(3600000, [&] { ever |= c->m.carrying(); return has_update(c) && !c->role; });
+  EXPECT_TRUE(has_update(c));
+  EXPECT_FALSE(ever) << "took the other board's update to carry before its own";
+  EXPECT_LT(CLK, (uint32_t)(OTA_CARRY_HOLD_MS / 2)) << "own update only after a carry hold ran out";
+  EXPECT_EQ(home_data, 0);
+}
+
+// Busy carrying a RAK update when its own update is offered: once the carry is done it goes for its own
+// at once, not after the carried copy's 15-min hold runs out.
+TEST(OtaAutolane, CarrierTakesItsOwnUpdateWithoutWaitingOutTheHold) {
+  reset({{2}, {2}, {0, 1}});
+  LNode* r = add_board(0); LNode* a = add_board(0); LNode* c = add_board(SIM_TARGET_ID);
+  ASSERT_TRUE(r->m.serve(SIM_MOTA_2K_OTHER, SIM_MOTA_2K_OTHER_LEN));
+  ASSERT_TRUE(a->m.serve(SIM_MOTA_2K, SIM_MOTA_2K_LEN));
+  r->m.announce();
+  run(3000);
+  a->m.announce();                       // heard while c is already busy with the carry
+  run(3600000, [&] { return c->m.carrying(); });
+  ASSERT_TRUE(c->m.carrying()) << "setup: c should be carrying the RAK update first";
+  uint32_t t0 = CLK;
+  run(3600000, [&] { return has_update(c) && !c->role; });
+  EXPECT_TRUE(has_update(c));
+  EXPECT_LT(CLK - t0, (uint32_t)(OTA_CARRY_HOLD_MS / 2)) << "waited for the carried copy to expire first";
+  EXPECT_EQ(home_data, 0);
+}
