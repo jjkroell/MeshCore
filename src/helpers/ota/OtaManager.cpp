@@ -448,6 +448,16 @@ void OtaManager::queryAll() { for (uint8_t i = 0; i < _n_src; i++) sendQuery(_so
 
 void OtaManager::reconsiderCatalog() {
   if (_autofetch == AUTOFETCH_OFF && !_have_desired_mid && !_desired_target) return;
+  // A source whose beacon came while we weren't interested (autofetch off) was noted but never asked for its
+  // list - and won't beacon again for up to a day. Ask now, one per re-check (jittered, suppressible). Bench:
+  // a ProMicro switched to autofetch knew only the desk's old list; the T114 next to it holding the very
+  // update was never asked.
+  if (!_pq_active)
+    for (uint8_t i = 0; i < _n_src; i++)
+      if (!_sources[i].have_catalog && (uint32_t)(_now_ms - _sources[i].last_ms) <= OTA_RECHECK_MAX_AGE_MS) {
+        scheduleQuery(_sources[i].seeder, _sources[i].digest);
+        break;
+      }
   // Holding another board's update only to pass it on must not keep us off our OWN update: re-check for it.
   bool carry_held = _fstate == COMPLETE && carrying();
   if (_fstate != IDLE && _fstate != FAILED && !carry_held) return;
@@ -458,14 +468,18 @@ void OtaManager::reconsiderCatalog() {
       if ((c.target_id == _target) != (pass == 0)) continue;
       if ((uint32_t)(_now_ms - c.last_ms) > OTA_RECHECK_MAX_AGE_MS) continue;
       if (!wantRow(c.mid, c.target_id, c.codec, c.flags)) continue;
-      for (uint8_t k = 0; k < c.n_seeders; k++) {
+      int8_t pick = -1;                            // first direct source not known to refuse a lane (else
+      for (uint8_t k = 0; k < c.n_seeders; k++) {   // the first direct one: it starts the usual wait)
         if (!sourceDirect(c.seeders[k])) continue;
-        if (c.target_id != _target) {
-          memcpy(_cand_mid, c.mid, 4); _cand_depth = (uint8_t)((c.flags & OTA_ROWF_DEPTH_MASK) >> OTA_ROWF_DEPTH_SHIFT);
-        }
-        considerFetch(c.mid, c.target_id, c.seeders[k], true);
-        return;
+        if (pick < 0) pick = (int8_t)k;
+        if (!alBad(c.mid, c.seeders[k])) { pick = (int8_t)k; break; }
       }
+      if (pick < 0) continue;
+      if (c.target_id != _target) {
+        memcpy(_cand_mid, c.mid, 4); _cand_depth = (uint8_t)((c.flags & OTA_ROWF_DEPTH_MASK) >> OTA_ROWF_DEPTH_SHIFT);
+      }
+      considerFetch(c.mid, c.target_id, c.seeders[pick], true);
+      return;
     }
   }
 }
@@ -641,7 +655,21 @@ void OtaManager::alMarkBad() {
 }
 
 bool OtaManager::alSwitchToAlt() {
-  if (!_al_alt_set) return false;
+  if (!_al_alt_set) {
+    // No other offer arrived during this plan - but the catalogue may already list another direct neighbour
+    // holding the same update (heard before the plan began). Bench: a desk that had stopped serving was asked
+    // first, said "autolane off", and a T114 one hop away holding the very same update was never tried.
+    for (uint8_t i = 0; i < _n_cat && !_al_alt_set; i++) {
+      const CatRow& c = _catalog[i];
+      if (memcmp(c.mid, _al_mid, 4) != 0) continue;
+      for (uint8_t k = 0; k < c.n_seeders; k++) {
+        const uint8_t* sd = c.seeders[k];
+        if (memcmp(sd, _al_peer, 4) == 0 || alBad(_al_mid, sd) || !sourceDirect(sd)) continue;
+        memcpy(_al_alt, sd, 4); _al_alt_set = true; break;
+      }
+    }
+    if (!_al_alt_set) return false;
+  }
   _al_alt_set = false;
   if (memcmp(_al_alt, _al_peer, 4) == 0 || alBad(_al_mid, _al_alt)) return false;
   memcpy(_al_peer, _al_alt, 4);
@@ -730,6 +758,10 @@ void OtaManager::handleLane(const uint8_t* m, uint16_t n) {
       if (!alHeld() || (int32_t)(until - _hold_until) > 0) _hold_until = until;
       if (!_hold_until) _hold_until = 1;
       memcpy(_hold_a, lm.from, 4); memcpy(_hold_b, lm.to, 4);
+    } else if (lm.kind == LANE_BUSY) {
+      // the pair we're holding off for didn't happen (no lane, not on, busy...): nothing is on the air now.
+      // (Holding on regardless made the asker's next try - at us - get "busy nearby" and back off minutes.)
+      if (alHeld() && memcmp(lm.from, _hold_b, 4) == 0 && memcmp(lm.to, _hold_a, 4) == 0) _hold_until = 0;
     } else if (lm.kind == LANE_DONE) {
       bool held_pair = alHeld() && (memcmp(lm.from, _hold_a, 4) == 0 || memcmp(lm.from, _hold_b, 4) == 0);
       if (held_pair) _hold_until = 0;
