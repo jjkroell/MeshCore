@@ -691,6 +691,7 @@ private:
   uint16_t   _al_n_served = 0, _al_n_fetched = 0;
 public:
   // goodbye (LANE_DONE) diagnostics, shown by `ota autolane bye`
+  uint16_t   adv_tx = 0, adv_rx = 0, reoffer_tx = 0;   // beacons sent / heard from others / sent to answer one
   uint16_t   bye_tx = 0, bye_skip = 0;            // fetch side: DONE sent on the lane / lane_bye with no AL_LANE
   uint16_t   done_rx = 0, done_ok = 0;            // DONE addressed to us / ... that matched our serve lane
   uint8_t    done_why = 0;                        // last mismatch: 1 not serving, 2 other peer, 3 other mid
