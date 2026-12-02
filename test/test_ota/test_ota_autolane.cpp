@@ -435,6 +435,54 @@ TEST(OtaAutolane, SourceAwayOnALaneSoTakeItFromTheRepeaterThatHasIt) {
   EXPECT_LT(CLK, 5u * 60000u) << "B kept waiting on the silent source";
 }
 
+// Bench (2026-12-02): the desk radio stopped serving (autolane off) after a repeater had taken the update. A
+// neighbour that heard both offers earlier, with autofetch off, is then switched on: its catalogue lists the
+// desk first. The desk says "autolane off" - the neighbour must ask the repeater it already knows holds the
+// update, not sit out the 10-min no-lane wait.
+TEST(OtaAutolane, RefusedSoAskTheOtherSourceAlreadyInTheCatalogue) {
+  reset({{1, 2}, {0, 2}, {0, 1}});
+  LNode* d = add_node(false); LNode* a = add_node(true); LNode* c = add_node(true);
+  a->m.set_lane_only(true); c->m.set_lane_only(true);
+  c->m.set_autofetch(OtaManager::AUTOFETCH_OFF);
+  ASSERT_TRUE(d->m.serve(SIM_MOTA_2K, SIM_MOTA_2K_LEN));
+  d->m.announce();
+  run(3600000, [&] { return has_update(a) && !a->role && !d->role; });
+  ASSERT_TRUE(has_update(a));
+  run(30000);                                                // A's "I have it" beacon reaches C
+  d->m.set_autolane(false);
+  c->m.set_autofetch(OtaManager::AUTOFETCH_ANY);
+  uint32_t t0 = CLK;
+  run(3600000, [&] { return has_update(c) && !c->role && !a->role; });
+  EXPECT_TRUE(has_update(c));
+  EXPECT_EQ(a->m.lanesServed(), 1) << "C didn't get it from A";
+  EXPECT_LT(CLK - t0, (uint32_t)OTA_AL_OFF_WAIT_MS) << "C sat out the no-lane wait on the desk";
+}
+
+// Same, but C did fetch both lists (`ota ls`) before autofetch went on: the desk is first in the list. It says
+// "autolane off" - C must go straight to A, the other source the catalogue already names.
+TEST(OtaAutolane, RefusedSoAskTheNextSourceInTheSameRow) {
+  reset({{1, 2}, {0, 2}, {0, 1}});
+  LNode* d = add_node(false); LNode* a = add_node(true); LNode* c = add_node(true);
+  a->m.set_lane_only(true); c->m.set_lane_only(true);
+  c->m.set_autofetch(OtaManager::AUTOFETCH_OFF);
+  ASSERT_TRUE(d->m.serve(SIM_MOTA_2K, SIM_MOTA_2K_LEN));
+  d->m.announce();
+  run(3600000, [&] { return has_update(a) && !a->role && !d->role; });
+  run(30000);
+  c->m.queryAll();
+  run(30000);
+  ASSERT_EQ(c->m.catalogCount(), 1);
+  ASSERT_EQ(c->m.catalogRow(0)->n_seeders, 2);
+  ASSERT_EQ(memcmp(c->m.catalogRow(0)->seeders[0], d->id, 4), 0) << "want the desk listed first";
+  d->m.set_autolane(false);
+  c->m.set_autofetch(OtaManager::AUTOFETCH_ANY);
+  uint32_t t0 = CLK;
+  run(3600000, [&] { return has_update(c) && !c->role && !a->role; });
+  EXPECT_TRUE(has_update(c));
+  EXPECT_EQ(a->m.lanesServed(), 1);
+  EXPECT_LT(CLK - t0, 90000u) << "C waited instead of asking A";
+}
+
 // ---- Lane-only (what the firmware runs): no transfer ever crosses the home channel ----
 
 // Source has autolane off: the fetcher keeps waiting and asking; it never falls back to the home channel.
