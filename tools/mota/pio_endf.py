@@ -155,13 +155,24 @@ def _nrf52_app_base():
     the SoftDevice headers because some 7.3.0 boards (Wio Tracker L1, XIAO) still compile against the
     6.1.1 headers; the linker script is what actually places the image."""
     import re
-    ld = env.GetProjectOption("board_build.ldscript", "") or env.get("LDSCRIPT_PATH", "")  # noqa: F821
+    ld = (env.GetProjectOption("board_build.ldscript", "")                      # noqa: F821
+          or env.BoardConfig().get("build.arduino.ldscript", ""))               # noqa: F821  (board default)
     if not ld:
         return None
-    path = ld if os.path.isabs(ld) else os.path.join(env["PROJECT_DIR"], ld)  # noqa: F821
-    try:
-        text = open(path).read()
-    except OSError:
+    cands = [ld] if os.path.isabs(ld) else [os.path.join(env["PROJECT_DIR"], ld)]  # noqa: F821
+    try:                                                   # board defaults live in the framework's linker dir
+        fw = env.PioPlatform().get_package_dir("framework-arduinoadafruitnrf52")  # noqa: F821
+        cands.append(os.path.join(fw, "cores", "nRF5", "linker", os.path.basename(ld)))
+    except Exception:
+        pass
+    text = None
+    for path in cands:
+        try:
+            text = open(path).read()
+            break
+        except OSError:
+            continue
+    if text is None:
         return None
     m = re.search(r"FLASH\s*\([^)]*\)\s*:\s*ORIGIN\s*=\s*(0x[0-9A-Fa-f]+)", text)
     return int(m.group(1), 16) if m else None
