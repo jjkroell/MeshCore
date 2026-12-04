@@ -118,6 +118,7 @@ typedef uint32_t  DispatcherAction;
 */
 class Dispatcher {
   Packet* outbound;  // current outbound packet
+  bool raw_outbound;  // a raw (non-Packet) frame from takeRawOutbound() is on air instead
   unsigned long outbound_expiry, outbound_start, total_air_time, rx_air_time;
   unsigned long next_tx_time;
   unsigned long cad_busy_start;
@@ -134,6 +135,10 @@ class Dispatcher {
   void updateTxBudget();
 
 protected:
+  // A packet/frame is on air right now. It has already left the outbound queue, so getOutboundTotal()==0
+  // does NOT mean "all sent": retuning or rebooting now cuts it off mid-transmission.
+  bool txInFlight() const { return outbound != NULL || raw_outbound; }
+  unsigned long raw_done_at = 0;   // when the last raw frame finished on air (OTA lane frame pacing)
   PacketManager* _mgr;
   Radio* _radio;
   MillisecondClock* _ms;
@@ -143,6 +148,7 @@ protected:
     : _radio(&radio), _ms(&ms), _mgr(&mgr)
   {
     outbound = NULL;
+    raw_outbound = false;
     total_air_time = rx_air_time = 0;
     next_tx_time = ms.getMillis();
     cad_busy_start = 0;
@@ -156,6 +162,15 @@ protected:
   }
 
   virtual DispatcherAction onRecvPacket(Packet* pkt) = 0;
+
+  // Raw frames: bytes on air that are NOT MeshCore packets (used by the OTA fast lane's direct frames).
+  // onRecvRaw() sees every received frame before packet parsing; return true to consume it. A subclass with
+  // raw frames to send returns true from hasRawOutbound(); checkSend() then calls takeRawOutbound() — only
+  // when no normal packet is due, so raw frames always yield to mesh traffic — and sends it through the same
+  // airtime budget, CAD/busy check and completion handling as a packet. Defaults: none.
+  virtual bool onRecvRaw(const uint8_t* raw, int len) { return false; }
+  virtual bool hasRawOutbound() const { return false; }
+  virtual int  takeRawOutbound(uint8_t* raw, int cap) { return 0; }
 
   virtual void logRxRaw(float snr, float rssi, const uint8_t raw[], int len) { }   // custom hook
 

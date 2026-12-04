@@ -2,6 +2,26 @@
 
 #include <Dispatcher.h>
 
+#if defined(ENABLE_OTA)
+  #include "helpers/ota/OtaLaneSpec.h"   // ota::LaneSpec (autolane starter signature)
+  // OTA-over-LoRa: lowest TX priority (selected only after all real traffic). The hop limit is runtime-
+  // tunable (OtaManager::max_hops(), `ota config hops`); the default lives in OtaManager.h.
+  #ifndef OTA_LANE_TURNAROUND_MS
+  #define OTA_LANE_TURNAROUND_MS 20   // on a lane, don't transmit until this long after the last packet heard
+  #endif
+  #ifndef OTA_LANE_FRAME_GAP_MS
+  #define OTA_LANE_FRAME_GAP_MS 8     // on a lane, leave this long between our own back-to-back data frames
+  #endif
+  #ifndef OTA_TX_PRIORITY
+  #define OTA_TX_PRIORITY 250
+  #endif
+  // An OTA flood is relayed only while this many pool slots stay free, so heavy OTA (best-effort, low-
+  // priority) can never monopolise the shared packet pool and starve real traffic.
+  #ifndef OTA_FWD_MIN_FREE
+  #define OTA_FWD_MIN_FREE 4
+  #endif
+#endif
+
 namespace mesh {
 
 class GroupChannel {
@@ -145,6 +165,60 @@ protected:
   */
   virtual void onRawDataRecv(Packet* packet) { }
 
+#if defined(ENABLE_OTA)
+  /**
+   * \brief  An OTA-over-LoRa packet (PAYLOAD_TYPE_OTA) has been received. Subclasses forward the
+   *         payload bytes to their OtaManager. See docs/ota_protocol.md.
+   */
+  virtual void onOtaRecv(Packet* packet) { }
+
+  /** \returns  max OTA flood reach in hops — accept up to N, relay while < N (0=direct). `ota config hops`. */
+  virtual uint8_t getOtaHopLimit() const;
+
+  /**
+   * \brief  OTA fast lane: retune the radio to temporary settings / back to the SAVED settings. A role that
+   *         can retune at runtime overrides all three (the repeater does); the default can't, and
+   *         `ota pull ... F,BW,SF,CR` / `ota lane` then refuse instead of arming a lane that never moves.
+   */
+  virtual bool otaCanRetune() const { return false; }
+  virtual bool otaRadioRetune(float freq, float bw, uint8_t sf, uint8_t cr) { return false; }
+  virtual void otaRadioRestore() { }
+  void otaLaneStep();                     // drive the lane state machine (called from loop)
+  void otaLaneEnd(uint8_t why);
+  // autolane: OtaManager agreed a lane with a neighbour -> arm it (false if this node can't right now)
+  static bool otaLaneStartAdapter(void* ctx, uint8_t role, const ota::LaneSpec& lane, const uint8_t* mid, uint32_t target);
+  bool otaInstallHeldForSharing();        // autolane: keep a fresh update (don't auto-install) while sharing it
+  void otaInstallStep() __attribute__((noinline));   // queued `ota install` + auto-install (own frame, see .cpp)
+  static void otaSignAdapter(void* ctx, uint8_t* sig, const uint8_t* msg, int len);   // `ota sign`
+
+  // OTA mesh-integration is centralized in Mesh::begin()/loop()/dispatch, so every role (repeater,
+  // companion, room, sensor, ...) gets fetch/serve/apply without per-example wiring.
+  static void otaSendAdapter(void* ctx, const uint8_t* msg, uint16_t len, bool flood);
+  // Direct frames (fast lane): OtaManager queues DATA here; the Dispatcher sends them when no packet is due.
+  static void otaSendDirectAdapter(void* ctx, const uint8_t* msg, uint16_t len, bool flood);
+  bool onRecvRaw(const uint8_t* raw, int len) override;
+  bool hasRawOutbound() const override { return _ota_raw_n != 0; }
+  int  takeRawOutbound(uint8_t* raw, int cap) override;
+  uint32_t otaLaneTurnaround() const;   // ms still to wait before transmitting on a lane (0 = go)
+#ifndef OTA_RAW_QUEUE
+#define OTA_RAW_QUEUE 10     // direct frames queued at once: one 2 KB block (9 slices) + 1 spare. ~2.5 KB RAM
+#endif
+  uint8_t  _ota_raw[OTA_RAW_QUEUE][255];
+  uint8_t  _ota_raw_len[OTA_RAW_QUEUE];
+  uint8_t  _ota_raw_head = 0, _ota_raw_n = 0;
+  uint32_t _ota_raw_drops = 0;
+  unsigned long _next_ota_tick = 0;
+  unsigned long _next_ota_announce = 0;   // auto-advertise our own fw: boot burst + every OTA_ANNOUNCE_INTERVAL
+  uint8_t       _ota_announce_count = 0;  // adverts sent so far (boot burst before settling to daily)
+  bool          _ota_resumed = false;     // one-shot: resumed an interrupted fetch staged in flash on boot
+  bool          _ota_autoinstall_tried = false;  // attempted auto-install for the current COMPLETE fetch
+  bool          _ota_auto_refused = false;       // install_msg holds an auto-install refusal (cleared by the next download)
+  bool          _ota_was_complete = false;       // fetch state was COMPLETE last loop (edge detection)
+  unsigned long _ota_complete_at = 0;            // when the current fetch completed
+  bool          _ota_announce_now = false;       // send the next beacon even if periodic beacons are off
+  uint8_t       _ota_share_beacons = 0;          // lane-only: beacons still due for a just-fetched update (now + mid-hold)
+#endif
+
   /**
    * \brief  Perform search of local DB of matching GroupChannels.
    * \param  channels  OUT - store matching channels in this array, up to max_matches
@@ -193,6 +267,14 @@ public:
   Packet* createPathReturn(const uint8_t* dest_hash, const uint8_t* secret, const uint8_t* path, uint8_t path_len, uint8_t extra_type, const uint8_t*extra, size_t extra_len);
   Packet* createPathReturn(const Identity& dest, const uint8_t* secret, const uint8_t* path, uint8_t path_len, uint8_t extra_type, const uint8_t*extra, size_t extra_len);
   Packet* createRawData(const uint8_t* data, size_t len);
+
+#if defined(ENABLE_OTA)
+  // Build a PAYLOAD_TYPE_OTA packet from raw OTA message bytes (route set by sendOtaFlood).
+  Packet* createOtaPacket(const uint8_t* data, size_t len);
+  // Flood-send at the lowest priority (so OTA never competes with mesh traffic).
+  void sendOtaFlood(Packet* packet, uint32_t delay_millis = 0);
+  void sendOtaZeroHop(Packet* packet, uint32_t delay_millis = 0);   // lane-only: direct, empty path, never relayed
+#endif
   Packet* createTrace(uint32_t tag, uint32_t auth_code, uint8_t flags = 0);
   Packet* createControlData(const uint8_t* data, size_t len);
 
