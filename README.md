@@ -1,3 +1,55 @@
+# MeshCore with OTA-over-LoRa (experimental fork)
+
+This fork carries **firmware updates over the LoRa mesh itself**: no USB, BLE, Wi-Fi or drone at the
+node being updated. A signed `.mota` update file is served by a nearby node and pulled, verified
+block by block, and installed by the target.
+
+It builds on [vk496's PR #2864](https://github.com/meshcore-dev/MeshCore/pull/2864) (`feature/ota-lora`),
+which is not merged upstream, and adds work to make it practical on real repeaters.
+
+> ⚠ **Experimental.** It has been bench-tested on a handful of repeaters, not deployed widely.
+> It targets **repeaters**. Keep USB access to a node until you trust it.
+
+## Branches
+
+| Branch | Base |
+|---|---|
+| **`ota-1.19.0`** (default) | MeshCore repeater-v1.19.0 + OTA, the newest |
+| `ota-1.18.0` | repeater-v1.18.0 + OTA, where most of the work and testing happened |
+| `ota-1.17.1`, `ota-1.17.0` | older releases + OTA |
+| `ota-1.17.1-dev` | earlier development history |
+
+`main` mirrors upstream MeshCore and has none of this.
+
+## What this fork adds on top of the PR
+
+- **Fast lane:** the seeder and the target move to a clear channel (for example SF5 / 500 kHz) for the
+  transfer, then return. Transfers take seconds to a minute instead of 15–20 minutes.
+- **Autolane and invite queue:** repeaters can pass an update along to their neighbours by themselves.
+- **2 KB blocks and direct frames** on the lane, with automatic fallback to mesh fragments.
+- **`ota sign`:** a radio on your desk signs update manifests with its own identity key, so there is no key file to manage.
+- Fixes from RF testing, including resume after reboot, a loop stack overflow during remote-admin
+  `ota install`, and prefs surviving an upgrade from older versions.
+
+## Hardware notes
+
+- **nRF52 (RAK4631, Heltec T114, ProMicro/Faketec, …)**:
+  - Needs vk496's OTA bootloader:
+    [Adafruit_nRF52_Bootloader_OTAFIX](https://github.com/vk496/Adafruit_nRF52_Bootloader_OTAFIX), branch `mota`
+    or release `dev-latest`. Install it once over USB.
+  - Updates must be **deltas**: only ~88 KB of flash is free for staging, so a full image does not fit.
+- **ESP32**: supported by the original PR (full or delta).
+
+## Docs and tools
+
+- [User guide](docs/ota_user_guide.md): commands for checking, downloading, installing, fast lanes and signing.
+- [Protocol spec](docs/ota_protocol.md)
+- [motatool](https://github.com/vk496/motatool) builds, signs and serves `.mota` files.
+- [ota-web](https://github.com/jjkroell/ota-web) is a browser page that builds updates and seeds them
+  from a radio plugged into your computer.
+
+---
+
 ## About MeshCore
 
 MeshCore is a lightweight, portable C++ library that enables multi-hop packet routing for embedded projects using LoRa and other packet radios. It is designed for developers who want to create resilient, decentralized communication networks that work without the internet.
